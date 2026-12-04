@@ -22,6 +22,8 @@ pub(crate) struct PresentScratch {
     /// Per block: registers that may still hold their entry value at the block's start (no call
     /// or unknown effect has written or clobbered them on some path from the entry).
     untouched: Vec<RegSet>,
+    /// Per block: union of `writes | clobbers` of every `Call` and `Unknown` in the block.
+    block_kills: Vec<RegSet>,
     walk: Walk,
     /// Per call and tail call (in `Interface::calls` order): the snapshot registers whose use is
     /// semantic, and those that are only `likely` arguments (the prepared-prefix rule).
@@ -78,39 +80,62 @@ pub(crate) fn present(
     s: &mut PresentScratch,
     stats: &mut InterfaceStats,
 ) {
-    untouched_since_entry(func, cfg, &mut s.untouched);
     s.own_extra = ctx.extra_params;
     s.positioned = RegSet::EMPTY;
     s.dead.sp = Some(abi.sp);
-    s.use_count.clear();
-    s.use_count.resize(func.num_insts(), 0);
-    for block in func.blocks() {
-        for inst in func.block_insts(block) {
-            func.for_each_use(inst, |v| {
-                if let Some(n) = s.use_count.get_mut(v.index()) {
-                    *n += 1;
-                }
-            });
-        }
-    }
-    s.call_index.clear();
-    s.call_index.extend(frame.calls.iter().enumerate().map(|(i, c)| (c.inst, i as u32)));
-    s.call_index.sort_unstable();
-    let mut forwarded_params = RegSet::EMPTY;
-    s.semantic_slots.clear();
+    s.block_kills.clear();
+    s.block_kills.resize(func.num_blocks(), RegSet::EMPTY);
+    let mut has_calls = false;
+    let mut has_kills = false;
     for &block in cfg.rpo() {
-        let mut untouched = s.untouched.get(block.index()).copied().unwrap_or(RegSet::EMPTY);
+        let mut kill = RegSet::EMPTY;
         for inst in func.block_insts(block) {
             let op = func.op(inst);
             if matches!(op, Op::Call | Op::TailCall) {
-                let semantic =
-                    call_args(func, cfg, abi, ctx, frame, inst, untouched, out, s, &mut forwarded_params);
-                s.semantic_slots.push(semantic);
-                stats.calls += 1;
+                has_calls = true;
             }
             if matches!(op, Op::Call | Op::Unknown) {
                 let site = func.site(func.inst(inst).site());
-                untouched = untouched.difference(site.writes).difference(site.clobbers);
+                kill = kill.union(site.writes).union(site.clobbers);
+            }
+        }
+        if !kill.is_empty() {
+            s.block_kills[block.index()] = kill;
+            has_kills = true;
+        }
+    }
+    let mut forwarded_params = RegSet::EMPTY;
+    s.semantic_slots.clear();
+    s.call_index.clear();
+    if has_calls {
+        untouched_since_entry(func, cfg, &s.block_kills, has_kills, &mut s.untouched);
+        s.use_count.clear();
+        s.use_count.resize(func.num_insts(), 0);
+        for block in func.blocks() {
+            for inst in func.block_insts(block) {
+                func.for_each_use(inst, |v| {
+                    if let Some(n) = s.use_count.get_mut(v.index()) {
+                        *n += 1;
+                    }
+                });
+            }
+        }
+        s.call_index.extend(frame.calls.iter().enumerate().map(|(i, c)| (c.inst, i as u32)));
+        s.call_index.sort_unstable();
+        for &block in cfg.rpo() {
+            let mut untouched = s.untouched.get(block.index()).copied().unwrap_or(RegSet::EMPTY);
+            for inst in func.block_insts(block) {
+                let op = func.op(inst);
+                if matches!(op, Op::Call | Op::TailCall) {
+                    let semantic =
+                        call_args(func, cfg, abi, ctx, frame, inst, untouched, out, s, &mut forwarded_params);
+                    s.semantic_slots.push(semantic);
+                    stats.calls += 1;
+                }
+                if matches!(op, Op::Call | Op::Unknown) {
+                    let site = func.site(func.inst(inst).site());
+                    untouched = untouched.difference(site.writes).difference(site.clobbers);
+                }
             }
         }
     }
@@ -173,33 +198,41 @@ pub(crate) fn present(
     marks.propagate(func, cfg, SEMANTIC);
     record_entry_bits(func, abi, marks, &mut s.entry_bits, true);
     // Separately: a work list holds the roots of one marking at a time.
-    for &root in &s.likely_roots {
-        marks.push(root, LIKELY);
+    if !s.likely_roots.is_empty() {
+        for &root in &s.likely_roots {
+            marks.push(root, LIKELY);
+        }
+        marks.propagate(func, cfg, LIKELY);
+        record_entry_bits(func, abi, marks, &mut s.entry_bits, false);
     }
-    marks.propagate(func, cfg, LIKELY);
-    record_entry_bits(func, abi, marks, &mut s.entry_bits, false);
     let own =
         decide_result(func, cfg, abi, ctx, exits, out, marks, &mut s.returned, &mut s.walk, &mut s.dead);
-    for exit in cfg.rpo().iter().filter_map(|&b| func.terminator(b)) {
-        if func.op(exit) != Op::Return {
-            continue;
-        }
-        let regs = func.site_reads(func.inst(exit).site());
-        // A narrow result (a `double` in `xmm0`) is all the callers read of its register.
-        let bits = u32::from(out.result.shape.bits);
-        for (i, &reg) in regs.iter().enumerate() {
-            if own.regs.contains(reg) {
-                let full = func.ty(func.args(exit)[i]).bits();
-                if bits != 0 && bits < full {
-                    marks.push_low(func.args(exit)[i], RESULT, bits);
-                } else {
-                    marks.push(func.args(exit)[i], RESULT);
+    if !own.regs.is_empty() {
+        let mut pushed_result = false;
+        for exit in cfg.rpo().iter().filter_map(|&b| func.terminator(b)) {
+            if func.op(exit) != Op::Return {
+                continue;
+            }
+            let regs = func.site_reads(func.inst(exit).site());
+            // A narrow result (a `double` in `xmm0`) is all the callers read of its register.
+            let bits = u32::from(out.result.shape.bits);
+            for (i, &reg) in regs.iter().enumerate() {
+                if own.regs.contains(reg) {
+                    pushed_result = true;
+                    let full = func.ty(func.args(exit)[i]).bits();
+                    if bits != 0 && bits < full {
+                        marks.push_low(func.args(exit)[i], RESULT, bits);
+                    } else {
+                        marks.push(func.args(exit)[i], RESULT);
+                    }
                 }
             }
         }
+        if pushed_result {
+            marks.propagate(func, cfg, RESULT);
+            record_entry_bits(func, abi, marks, &mut s.entry_bits, false);
+        }
     }
-    marks.propagate(func, cfg, RESULT);
-    record_entry_bits(func, abi, marks, &mut s.entry_bits, false);
 
     direct_uses(func, marks, out, &s.semantic_slots, &mut s.direct);
     // What reaches a weak candidate at a return (no marking: a `void` text has no result that
@@ -393,23 +426,31 @@ fn call_frame_of<'f>(
 }
 
 /// Forward "may still hold its entry value" over the blocks.
-fn untouched_since_entry(func: &Function, cfg: &Cfg, out: &mut Vec<RegSet>) {
-    out.clear();
-    out.resize(func.num_blocks(), RegSet::EMPTY);
+fn untouched_since_entry(
+    func: &Function,
+    cfg: &Cfg,
+    block_kills: &[RegSet],
+    has_kills: bool,
+    out: &mut Vec<RegSet>,
+) {
     let all = all_regs(func);
+    out.clear();
+    if !has_kills {
+        out.resize(func.num_blocks(), all);
+        return;
+    }
+    out.resize(func.num_blocks(), RegSet::EMPTY);
     if let Some(slot) = out.get_mut(func.entry().index()) {
         *slot = all;
+    }
+    if cfg.rpo().len() <= 1 {
+        return;
     }
     loop {
         let mut changed = false;
         for &block in cfg.rpo() {
-            let mut set = out.get(block.index()).copied().unwrap_or(RegSet::EMPTY);
-            for inst in func.block_insts(block) {
-                if matches!(func.op(inst), Op::Call | Op::Unknown) {
-                    let site = func.site(func.inst(inst).site());
-                    set = set.difference(site.writes).difference(site.clobbers);
-                }
-            }
+            let kill = block_kills.get(block.index()).copied().unwrap_or(RegSet::EMPTY);
+            let set = out.get(block.index()).copied().unwrap_or(RegSet::EMPTY).difference(kill);
             for edge in func.block_succs(block) {
                 let target: Block = func.edge_target(edge);
                 if let Some(slot) = out.get_mut(target.index()) {
@@ -493,6 +534,7 @@ fn unprepared(
 fn set_for_call(
     func: &Function,
     cfg: &Cfg,
+    block_kills: &[RegSet],
     call: Inst,
     value: Inst,
     reg: RegId,
@@ -507,34 +549,11 @@ fn set_for_call(
         // A constant (shared by every use of its value) was set for the call when every path
         // from its definition to the call passes a call that changes the register: the
         // register was set again after it (a constant still there from `rep stos` is not).
-        return set_again(func, cfg, value, call, reg, walk);
+        return set_again(func, cfg, block_kills, value, call, reg, walk);
     }
     func.inst_block(value) == func.inst_block(call)
         && use_count.get(value.index()) == Some(&1)
         && func.op(value) != Op::Param
-}
-
-/// Whether `value` (no constant, no leftover), in `reg` at `call`, was put there after the last
-/// change of the register: every path from its definition to the call passes a call or effect
-/// that writes or clobbers `reg`, so the code set the register again with a value it already
-/// had (`lea rcx, [rbp+0x17]; call ctor; lea rdx, [rbp+0x17]; call f`: the address is one value
-/// in the IR, with two uses). Weaker than [`set_for_call`] (the register may have been set for
-/// the code between the change and the call): evidence over all the callers of a function
-/// only, and only in code whose compiler keeps no value of its own in an argument register
-/// across a call (`CallArgs::extra_set_again`).
-fn set_after_change(
-    func: &Function,
-    cfg: &Cfg,
-    call: Inst,
-    value: Inst,
-    reg: RegId,
-    untouched: RegSet,
-    walk: &mut Walk,
-) -> bool {
-    func.const_u64(value).is_none()
-        && func.op(value) != Op::Param
-        && !unprepared(func, cfg, value, reg, untouched, walk)
-        && set_again(func, cfg, value, call, reg, walk)
 }
 
 /// The argument register whose entry value `value` is, unchanged or through copies of its low
@@ -559,6 +578,7 @@ fn entry_copy(func: &Function, value: Inst) -> Option<RegId> {
 fn caller_sets(
     func: &Function,
     cfg: &Cfg,
+    block_kills: &[RegSet],
     call: Inst,
     value: Inst,
     reg: RegId,
@@ -569,13 +589,21 @@ fn caller_sets(
     if func.const_u64(value).is_some() {
         !unprepared(func, cfg, value, reg, untouched, walk)
     } else {
-        set_for_call(func, cfg, call, value, reg, untouched, use_count, walk)
+        set_for_call(func, cfg, block_kills, call, value, reg, untouched, use_count, walk)
     }
 }
 
 /// Whether every path from `value`'s definition to `call` passes a call or effect that writes or
 /// clobbers `reg` (at most 256 blocks walked; beyond, no).
-fn set_again(func: &Function, cfg: &Cfg, value: Inst, call: Inst, reg: RegId, walk: &mut Walk) -> bool {
+fn set_again(
+    func: &Function,
+    cfg: &Cfg,
+    block_kills: &[RegSet],
+    value: Inst,
+    call: Inst,
+    reg: RegId,
+    walk: &mut Walk,
+) -> bool {
     let changes = |inst: Inst| {
         matches!(func.op(inst), Op::Call | Op::Unknown) && {
             let site = func.site(func.inst(inst).site());
@@ -588,6 +616,9 @@ fn set_again(func: &Function, cfg: &Cfg, value: Inst, call: Inst, reg: RegId, wa
     // The part of a block before `until` (the call), or after `from` (the definition): whether a
     // change of the register lies in it.
     let scan = |block: Block, from: Option<Inst>, until: Option<Inst>| {
+        if !block_kills.get(block.index()).is_some_and(|k| k.contains(reg)) {
+            return false;
+        }
         let mut started = from.is_none();
         for inst in func.block_insts(block) {
             if Some(inst) == until {
@@ -626,7 +657,7 @@ fn set_again(func: &Function, cfg: &Cfg, value: Inst, call: Inst, reg: RegId, wa
             }
             continue;
         }
-        if scan(block, None, None) {
+        if block_kills.get(block.index()).is_some_and(|k| k.contains(reg)) {
             continue;
         }
         walk.stack.extend(cfg.preds(block).iter().map(|p| Inst::from_u32(p.index() as u32)));
@@ -749,9 +780,21 @@ fn call_args(
                     // nothing (`__noarg`).
                     let set = snapshot_value(func, inst, reg).is_some_and(|v| {
                         !is_clobber_of(func, v, reg)
-                            && (caller_sets(func, cfg, inst, v, reg, untouched, &s.use_count, &mut s.walk)
-                                || set_after_change(func, cfg, inst, v, reg, untouched, &mut s.walk)
-                                || frame_address(func, abi.sp, v))
+                            && (frame_address(func, abi.sp, v)
+                                || (!unprepared(func, cfg, v, reg, untouched, &mut s.walk)
+                                    && (func.const_u64(v).is_some()
+                                        || (func.op(v) != Op::Param
+                                            && ((func.inst_block(v) == func.inst_block(inst)
+                                                && s.use_count.get(v.index()) == Some(&1))
+                                                || set_again(
+                                                    func,
+                                                    cfg,
+                                                    &s.block_kills,
+                                                    v,
+                                                    inst,
+                                                    reg,
+                                                    &mut s.walk,
+                                                ))))))
                     });
                     if let Some(arg) = out.args.last_mut() {
                         arg.unread = true;
@@ -812,14 +855,27 @@ fn call_args(
                             let untouched_own = func.op(v) == Op::EntryReg && own == reg;
                             extra_forwards |= ((j as u32 + 1) | (u32::from(untouched_own) << 3)) << (4 * k);
                         }
-                        if set_for_call(func, cfg, inst, v, reg, untouched, &s.use_count, &mut s.walk) {
-                            set |= 1 << k;
+                        if !unprepared(func, cfg, v, reg, untouched, &mut s.walk) {
+                            if func.const_u64(v).is_some() {
+                                if set_again(func, cfg, &s.block_kills, v, inst, reg, &mut s.walk) {
+                                    set |= 1 << k;
+                                } else {
+                                    extra_constant |= 1 << k;
+                                }
+                            } else if func.op(v) != Op::Param
+                                && func.inst_block(v) == func.inst_block(inst)
+                                && s.use_count.get(v.index()) == Some(&1)
+                            {
+                                set |= 1 << k;
+                            } else if func.op(v) != Op::Param
+                                && set_again(func, cfg, &s.block_kills, v, inst, reg, &mut s.walk)
+                            {
+                                extra_set_again |= 1 << k;
+                            } else {
+                                extra_prepared |= 1 << k;
+                            }
                         } else if func.const_u64(v).is_some() {
                             extra_constant |= 1 << k;
-                        } else if set_after_change(func, cfg, inst, v, reg, untouched, &mut s.walk) {
-                            extra_set_again |= 1 << k;
-                        } else if !unprepared(func, cfg, v, reg, untouched, &mut s.walk) {
-                            extra_prepared |= 1 << k;
                         }
                     }
                 }
@@ -999,7 +1055,17 @@ fn call_args(
             } else {
                 for &reg in abi.int_args.iter().take(ints).skip(top) {
                     let Some(v) = snapshot_value(func, inst, reg) else { break };
-                    if !caller_sets(func, cfg, inst, v, reg, untouched, &s.use_count, &mut s.walk) {
+                    if !caller_sets(
+                        func,
+                        cfg,
+                        &s.block_kills,
+                        inst,
+                        v,
+                        reg,
+                        untouched,
+                        &s.use_count,
+                        &mut s.walk,
+                    ) {
                         break;
                     }
                     reg_arg(reg, None, out);
@@ -1014,7 +1080,17 @@ fn call_args(
             if target.is_some() && !tail {
                 for (k, &reg) in abi.int_args.iter().enumerate().take(16) {
                     if snapshot_value(func, inst, reg).is_some_and(|v| {
-                        caller_sets(func, cfg, inst, v, reg, untouched, &s.use_count, &mut s.walk)
+                        caller_sets(
+                            func,
+                            cfg,
+                            &s.block_kills,
+                            inst,
+                            v,
+                            reg,
+                            untouched,
+                            &s.use_count,
+                            &mut s.walk,
+                        )
                     }) {
                         set_slots |= 1 << k;
                     }
@@ -1114,7 +1190,17 @@ fn presented_args(
         let value = snapshot_value(func, inst, reg).filter(|&v| {
             !is_clobber_of(func, v, reg)
                 && (sum.reads.contains(reg)
-                    || caller_sets(func, cfg, inst, v, reg, untouched, &s.use_count, &mut s.walk))
+                    || caller_sets(
+                        func,
+                        cfg,
+                        &s.block_kills,
+                        inst,
+                        v,
+                        reg,
+                        untouched,
+                        &s.use_count,
+                        &mut s.walk,
+                    ))
         });
         push(reg, value, out);
     }
@@ -1123,7 +1209,7 @@ fn presented_args(
         let top = (0..ints).rev().find(|&k| shape.present & (1 << k) != 0).map_or(0, |k| k + 1);
         for &reg in &abi.int_args[top..] {
             let Some(v) = snapshot_value(func, inst, reg) else { break };
-            if !caller_sets(func, cfg, inst, v, reg, untouched, &s.use_count, &mut s.walk) {
+            if !caller_sets(func, cfg, &s.block_kills, inst, v, reg, untouched, &s.use_count, &mut s.walk) {
                 break;
             }
             push(reg, Some(v), out);

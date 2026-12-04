@@ -25,6 +25,9 @@ pub(crate) struct Relevance {
     marks: Vec<u8>,
     /// Demanded bits of the marking in progress (`current`).
     masks: Vec<u128>,
+    /// Instructions whose `masks` entry is currently non-zero (avoids scanning/zeroing all
+    /// `num_insts` entries of `masks` on every marking switch).
+    touched: Vec<Inst>,
     current: u8,
     work: Vec<Inst>,
     pending: Vec<Inst>,
@@ -81,10 +84,17 @@ pub(crate) fn passed_on_unchanged(
 
 impl Relevance {
     pub(crate) fn reset(&mut self, func: &Function) {
+        let n = func.num_insts();
         self.marks.clear();
-        self.marks.resize(func.num_insts(), 0);
-        self.masks.clear();
-        self.masks.resize(func.num_insts(), 0);
+        self.marks.resize(n, 0);
+        for v in self.touched.drain(..) {
+            if let Some(m) = self.masks.get_mut(v.index()) {
+                *m = 0;
+            }
+        }
+        if self.masks.len() < n {
+            self.masks.resize(n, 0);
+        }
         self.current = 0;
         self.work.clear();
     }
@@ -105,16 +115,19 @@ impl Relevance {
     fn select(&mut self, bit: u8) {
         if self.current != bit {
             self.finish();
-            self.masks.iter_mut().for_each(|m| *m = 0);
+            for v in self.touched.drain(..) {
+                self.masks[v.index()] = 0;
+            }
             self.current = bit;
         }
     }
 
-    /// Records the marking in progress in `marks`.
+    /// Records the marking in progress in `marks`, keeping `masks` readable until the next
+    /// marking starts (`select`) or `reset`.
     fn finish(&mut self) {
         let bit = self.current;
-        for (mark, &mask) in self.marks.iter_mut().zip(&self.masks) {
-            if mask != 0 {
+        for &v in &self.touched {
+            if let Some(mark) = self.marks.get_mut(v.index()) {
                 *mark |= bit;
             }
         }
@@ -125,8 +138,12 @@ impl Relevance {
             return;
         }
         if let Some(m) = self.masks.get_mut(value.index()) {
-            let new = *m | mask;
-            if new != *m {
+            let old = *m;
+            let new = old | mask;
+            if new != old {
+                if old == 0 {
+                    self.touched.push(value);
+                }
                 *m = new;
                 self.work.push(value);
             }

@@ -667,15 +667,7 @@ pub(crate) fn solve(
     }
     let t = fd_core::phase!("flow.prepare");
     // Every function's (slot, offset) list, one after the other: its cells are dense.
-    let lists = derefs(records);
-    let mut deref_start = Vec::with_capacity(n + 1);
-    let mut deref_keys = Vec::with_capacity(lists.iter().map(|l| l.len()).sum());
-    for list in &lists {
-        deref_start.push(deref_keys.len() as u32);
-        deref_keys.extend_from_slice(list);
-    }
-    deref_start.push(deref_keys.len() as u32);
-    drop(lists);
+    let (deref_keys, deref_start) = derefs(records);
     let mut state = State {
         h: &h,
         records,
@@ -690,9 +682,9 @@ pub(crate) fn solve(
         extra_derefs: FxHashMap::default(),
         readers: FxHashMap::default(),
         subscribed: FxHashSet::default(),
-        result_readers: result_readers(records),
+        result_readers: Csr::default(),
         global_readers: FxHashMap::default(),
-        callers: vec![Vec::new(); n],
+        callers: Csr::default(),
         code: FxHashMap::default(),
         implementations: FxHashMap::default(),
         pool: Vec::new(),
@@ -941,29 +933,74 @@ fn frame_at(frame: &[(i32, u32)], at: i32) -> u32 {
     frame.binary_search_by_key(&at, |f| f.0).map_or(BOTTOM, |i| frame[i].1)
 }
 
-/// Per function, the records that read its result (a call's result, a forwarded one).
-fn result_readers(records: &[Option<&FlowRecord>]) -> Vec<Vec<u32>> {
-    let mut readers = vec![Vec::new(); records.len()];
-    for (f, r) in records.iter().enumerate() {
-        let Some(r) = r else { continue };
-        let facts = r.sources.iter().chain(r.sinks.iter());
-        for fact in facts.filter(|x| matches!(x.kind(), K_RESULT | K_FORWARD)) {
-            if let Some(list) = readers.get_mut(fact.a as usize)
-                && list.last() != Some(&(f as u32))
-            {
-                list.push(f as u32);
+/// Flat compressed-sparse-row adjacency list (`u32 -> &[u32]`), avoiding per-key `Vec` allocations.
+#[derive(Default)]
+struct Csr {
+    starts: Vec<u32>,
+    data: Vec<u32>,
+}
+
+impl Csr {
+    fn build(n: usize, pairs: &[(u32, u32)]) -> Self {
+        let mut starts = vec![0u32; n + 1];
+        for &(k, _) in pairs {
+            if (k as usize) < n {
+                starts[k as usize + 1] += 1;
             }
         }
+        for i in 0..n {
+            starts[i + 1] += starts[i];
+        }
+        let total = starts[n] as usize;
+        let mut data = vec![0u32; total];
+        let mut cursor = starts[..n].to_vec();
+        for &(k, v) in pairs {
+            if (k as usize) < n {
+                let pos = &mut cursor[k as usize];
+                data[*pos as usize] = v;
+                *pos += 1;
+            }
+        }
+        // Sort and deduplicate each bucket in place, compacting into `data`.
+        let mut write = 0usize;
+        for i in 0..n {
+            let lo = starts[i] as usize;
+            let hi = starts[i + 1] as usize;
+            starts[i] = write as u32;
+            if lo == hi {
+                continue;
+            }
+            data[lo..hi].sort_unstable();
+            let mut prev = u32::MAX;
+            for r in lo..hi {
+                let v = data[r];
+                if v != prev {
+                    data[write] = v;
+                    write += 1;
+                    prev = v;
+                }
+            }
+        }
+        starts[n] = write as u32;
+        data.truncate(write);
+        Self { starts, data }
     }
-    readers
+
+    #[inline]
+    fn get(&self, k: u32) -> &[u32] {
+        let Some(&lo) = self.starts.get(k as usize) else { return &[] };
+        let Some(&hi) = self.starts.get(k as usize + 1) else { return &[] };
+        &self.data[lo as usize..hi as usize]
+    }
 }
 
 /// Per function, the (slot, offset) its parameters' pointees are read or written at: the
 /// loads and stores through a local that is a parameter's entry value, and, to a fixpoint,
 /// those of the callees it passes such a local (or an address into it) to. Sorted, at most
-/// `MAX_DEREFS` per slot.
-fn derefs(records: &[Option<&FlowRecord>]) -> Vec<Box<[(u8, u32)]>> {
-    let mut sets: Vec<Vec<(u8, u32)>> = vec![Vec::new(); records.len()];
+/// `MAX_DEREFS` per slot, returned directly as CSR `(keys, starts)`.
+fn derefs(records: &[Option<&FlowRecord>]) -> (Vec<(u8, u32)>, Vec<u32>) {
+    let n = records.len();
+    let mut sets: Vec<Vec<(u8, u32)>> = vec![Vec::new(); n];
     // (function, its slot, callee, the callee's slot, offset added).
     let mut passes: Vec<(u32, u8, u32, u8, u32)> = Vec::new();
     for (f, r) in records.iter().enumerate() {
@@ -974,10 +1011,11 @@ fn derefs(records: &[Option<&FlowRecord>]) -> Vec<Box<[(u8, u32)]>> {
             let (into, offset) = match fact.kind() {
                 K_LOAD | K_STORE | K_STORE_OTHER => match r.locals.get(fact.a as usize) {
                     Some(b) => {
-                        for k in 0..FLOW_SLOTS as u8 {
-                            if b.params & (1 << k) != 0 {
-                                sets[f].push((k, fact.b));
-                            }
+                        let mut p = b.params;
+                        while p != 0 {
+                            let k = p.trailing_zeros() as u8;
+                            p &= p - 1;
+                            sets[f].push((k, fact.b));
                         }
                         continue;
                     }
@@ -987,27 +1025,40 @@ fn derefs(records: &[Option<&FlowRecord>]) -> Vec<Box<[(u8, u32)]>> {
                 K_ARG_FIELD => (fact.a, fact.b),
                 _ => continue,
             };
-            for k in 0..FLOW_SLOTS as u8 {
-                if base.params & (1 << k) != 0 {
-                    passes.push((f as u32, k, into, fact.slot(), offset));
-                }
+            let mut p = base.params;
+            while p != 0 {
+                let k = p.trailing_zeros() as u8;
+                p &= p - 1;
+                passes.push((f as u32, k, into, fact.slot(), offset));
             }
         }
     }
     for list in &mut sets {
-        normalize(list);
+        if list.len() > 1 {
+            normalize(list);
+        }
     }
-    // To a fixpoint (bounded: every set is bounded).
+    // To a fixpoint (bounded: every set is bounded). Reuse one scratch buffer across all edges.
+    let mut add: Vec<(u8, u32)> = Vec::new();
     for _ in 0..8 {
         let mut changed = false;
         for &(f, k, g, slot, offset) in &passes {
-            let add: Vec<(u8, u32)> = sets
-                .get(g as usize)
-                .map(|l| l.iter().filter(|d| d.0 == slot).map(|d| (k, d.1.wrapping_add(offset))).collect())
-                .unwrap_or_default();
+            let Some(src) = sets.get(g as usize) else { continue };
+            if src.is_empty() {
+                continue;
+            }
+            add.clear();
+            for &(s, o) in src {
+                if s == slot {
+                    add.push((k, o.wrapping_add(offset)));
+                }
+            }
+            if add.is_empty() {
+                continue;
+            }
             let list = &mut sets[f as usize];
             let before = list.len();
-            for d in add {
+            for &d in &add {
                 if list.binary_search(&d).is_err() {
                     list.push(d);
                 }
@@ -1021,7 +1072,15 @@ fn derefs(records: &[Option<&FlowRecord>]) -> Vec<Box<[(u8, u32)]>> {
             break;
         }
     }
-    sets.into_iter().map(Vec::into_boxed_slice).collect()
+    let total: usize = sets.iter().map(Vec::len).sum();
+    let mut deref_start = Vec::with_capacity(n + 1);
+    let mut deref_keys = Vec::with_capacity(total);
+    for list in &sets {
+        deref_start.push(deref_keys.len() as u32);
+        deref_keys.extend_from_slice(list);
+    }
+    deref_start.push(deref_keys.len() as u32);
+    (deref_keys, deref_start)
 }
 
 /// Sorted, distinct, at most `MAX_DEREFS` offsets per slot.
@@ -1062,12 +1121,12 @@ struct State<'a, 's> {
     /// Per cell, the functions that read it (subscribed as their reads resolve).
     readers: FxHashMap<Node, Vec<u32>>,
     subscribed: FxHashSet<(Node, u32)>,
-    result_readers: Vec<Vec<u32>>,
+    result_readers: Csr,
     /// The records reading a global (a load, an address passed to a callee reading through
     /// it), and per function the records passing it an address (what it stores there is
     /// theirs).
     global_readers: FxHashMap<u32, Vec<u32>>,
-    callers: Vec<Vec<u32>>,
+    callers: Csr,
     /// Per global holding a code pointer some call goes through: the functions stored there
     /// (sorted), `None` when something else is (another constant, a value, its address passed).
     code: FxHashMap<u32, Option<Vec<u32>>>,
@@ -1099,18 +1158,24 @@ struct State<'a, 's> {
 }
 
 impl State<'_, '_> {
-    /// `global_readers` and `callers`, from the records.
+    /// `result_readers`, `global_readers`, `callers`, and `code`, from a single pass over the records.
     fn static_readers(&mut self) {
+        let n = self.records.len();
+        let mut result_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut caller_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut code: FxHashMap<u32, Option<Vec<u32>>> = FxHashMap::default();
         for (f, r) in self.records.iter().enumerate() {
             let Some(r) = r else { continue };
             let f = f as u32;
             for fact in r.sources.iter().chain(r.sinks.iter()) {
                 match fact.kind() {
+                    K_RESULT | K_FORWARD => result_pairs.push((fact.a, f)),
+                    K_CODE_RESULT => {
+                        code.entry(fact.b).or_insert_with(|| Some(Vec::new()));
+                    }
                     K_GLOBAL_LOAD => self.global_readers.entry(fact.b).or_default().push(f),
                     K_ARG | K_ARG_FIELD | K_ARG_FRAME | K_ARG_GLOBAL => {
-                        if let Some(list) = self.callers.get_mut(fact.a as usize) {
-                            list.push(f);
-                        }
+                        caller_pairs.push((fact.a, f));
                         if fact.kind() == K_ARG_GLOBAL {
                             for i in self.slot_derefs(fact.a, fact.slot()) {
                                 let (_, o) = self.deref(fact.a, i);
@@ -1122,25 +1187,20 @@ impl State<'_, '_> {
                 }
             }
         }
-        for list in self.global_readers.values_mut().chain(self.callers.iter_mut()) {
+        self.result_readers = Csr::build(n, &result_pairs);
+        self.callers = Csr::build(n, &caller_pairs);
+        for list in self.global_readers.values_mut() {
             list.sort_unstable();
             list.dedup();
         }
-        self.code_pointers();
+        if !code.is_empty() {
+            self.finish_code_pointers(code);
+        }
     }
 
-    /// `code`: the globals calls go through, and what is stored there (by the records, and in
-    /// the image before the program runs).
-    fn code_pointers(&mut self) {
-        let mut code: FxHashMap<u32, Option<Vec<u32>>> = FxHashMap::default();
-        for r in self.records.iter().flatten() {
-            for fact in r.sources.iter().filter(|x| x.kind() == K_CODE_RESULT) {
-                code.entry(fact.b).or_insert_with(|| Some(Vec::new()));
-            }
-        }
-        if code.is_empty() {
-            return;
-        }
+    /// Populates `code`: the globals calls go through, and what is stored there (by the records,
+    /// and in the image before the program runs).
+    fn finish_code_pointers(&mut self, mut code: FxHashMap<u32, Option<Vec<u32>>>) {
         let program = self.program;
         for (&global, set) in code.iter_mut() {
             match (program.initial)(global) {
@@ -1151,16 +1211,10 @@ impl State<'_, '_> {
                 },
             }
         }
-        for (f, r) in self.records.iter().enumerate() {
-            let Some(r) = r else { continue };
+        for r in self.records.iter().flatten() {
             for fact in r.sinks.iter() {
                 let global = match fact.kind() {
-                    K_GLOBAL_CODE | K_GLOBAL_STORE | K_GLOBAL_STORE_OTHER => fact.b,
-                    K_ARG_GLOBAL => {
-                        // (Its address passed to a callee that may write there.)
-                        let _ = f;
-                        fact.b
-                    }
+                    K_GLOBAL_CODE | K_GLOBAL_STORE | K_GLOBAL_STORE_OTHER | K_ARG_GLOBAL => fact.b,
                     _ => continue,
                 };
                 let Some(set) = code.get_mut(&global) else { continue };
@@ -1260,25 +1314,42 @@ impl State<'_, '_> {
     fn wake(&mut self, node: Node) {
         match node {
             Node::Global(a) => {
-                let Some(readers) = self.global_readers.get(&a) else { return };
-                for i in 0..readers.len() {
-                    let reader = self.global_readers[&a][i];
-                    self.push(reader);
+                if let Some(readers) = self.global_readers.get(&a) {
+                    for &reader in readers {
+                        if let Some(q) = self.queued.get_mut(reader as usize)
+                            && !*q
+                            && self.records.get(reader as usize).is_some_and(Option::is_some)
+                        {
+                            *q = true;
+                            self.queue.push_back(reader);
+                        }
+                    }
                 }
             }
             // The function itself (its loads through the parameter) and its callers.
             Node::DerefOut(g, ..) => {
                 self.push(g);
-                for i in 0..self.callers.get(g as usize).map_or(0, Vec::len) {
-                    let reader = self.callers[g as usize][i];
-                    self.push(reader);
+                for &reader in self.callers.get(g) {
+                    if let Some(q) = self.queued.get_mut(reader as usize)
+                        && !*q
+                        && self.records.get(reader as usize).is_some_and(Option::is_some)
+                    {
+                        *q = true;
+                        self.queue.push_back(reader);
+                    }
                 }
             }
             _ => {
-                let Some(readers) = self.readers.get(&node) else { return };
-                for i in 0..readers.len() {
-                    let reader = self.readers[&node][i];
-                    self.push(reader);
+                if let Some(readers) = self.readers.get(&node) {
+                    for &reader in readers {
+                        if let Some(q) = self.queued.get_mut(reader as usize)
+                            && !*q
+                            && self.records.get(reader as usize).is_some_and(Option::is_some)
+                        {
+                            *q = true;
+                            self.queue.push_back(reader);
+                        }
+                    }
                 }
             }
         }
@@ -1293,12 +1364,13 @@ impl State<'_, '_> {
             let at = self.deref_index(g, k, o).ok_or((k, o));
             return self.write_deref(g, at, matches!(node, Node::DerefOut(..)), class);
         }
-        let old = self.cells.get(&node).copied().unwrap_or(BOTTOM);
-        let joined = self.h.join(old, class);
-        if joined == old {
+        let h = self.h;
+        let cell = self.cells.entry(node).or_insert(BOTTOM);
+        let joined = h.join(*cell, class);
+        if joined == *cell {
             return;
         }
-        self.cells.insert(node, joined);
+        *cell = joined;
         self.wake(node);
     }
 
@@ -1318,9 +1390,14 @@ impl State<'_, '_> {
         let joined = self.h.join(old, class);
         if joined != old {
             self.results[f as usize] = joined;
-            for i in 0..self.result_readers[f as usize].len() {
-                let reader = self.result_readers[f as usize][i];
-                self.push(reader);
+            for &reader in self.result_readers.get(f) {
+                if let Some(q) = self.queued.get_mut(reader as usize)
+                    && !*q
+                    && self.records.get(reader as usize).is_some_and(Option::is_some)
+                {
+                    *q = true;
+                    self.queue.push_back(reader);
+                }
             }
             self.wake(Node::Result(f));
         }

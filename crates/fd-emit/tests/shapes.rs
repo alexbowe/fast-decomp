@@ -2302,6 +2302,8 @@ b5:
     // variable read if `v7` coalesced with `v1`.
     let text = support::emit(ir);
     assert!(text.contains("switch ("), "{text}");
+}
+
 /// Constant arguments to known library calls print their symbolic spelling as an inline comment
 /// when `Names::call_arg_constant` answers, keeping the emitted C self-contained.
 #[test]
@@ -2350,6 +2352,24 @@ b0:
         call: Inst::from_u32(5),
         args: &call_args,
         results: &[R0],
+        likely: false,
+        open: false,
+        unset: &[],
+        removable_stores: &[],
+        narrow: &[],
+        narrow_likely: &[],
+        vcall: None,
+        this_cast: None,
+    }];
+    let facts = Facts {
+        calls: &calls,
+        result: Some(ResultFact { regs: &[R0], ty: None, bits: 0, likely: false }),
+        ..Facts::default()
+    };
+    let text = support::emit_with(ir, &facts, &LibNames, EmitOptions::default());
+    assert!(text.contains("VirtualAlloc(r1, r2, 8192 /* MEM_RESERVE */, 4 /* PAGE_READWRITE */)"), "{text}");
+}
+
 /// A stack frame region typed by a library prototype (`Facts::frame_structs`) coalesces into a
 /// single `struct` local, accesses matching fields via `.field`, takes its address via `&local`,
 /// and falls back to byte-offset accesses for non-field offsets. Partially overlapping accesses
@@ -2394,12 +2414,6 @@ b0:
         this_cast: None,
     }];
     let facts = Facts {
-        calls: &calls,
-        result: Some(ResultFact { regs: &[R0], ty: None, bits: 0, likely: false }),
-        ..Facts::default()
-    };
-    let text = support::emit_with(ir, &facts, &LibNames, EmitOptions::default());
-    assert!(text.contains("VirtualAlloc(r1, r2, 8192 /* MEM_RESERVE */, 4 /* PAGE_READWRITE */)"), "{text}");
         result: Some(ResultFact { regs: &[R0], ty: None, bits: 0, likely: false }),
         calls: &calls,
         structs: &structs,
@@ -2418,6 +2432,8 @@ b0:
     let overlapping = Facts { frame_structs: &[(-48, 0, 28)], ..facts };
     let text = support::emit_with(ir, &overlapping, &fd_emit::NoNames, EmitOptions::default());
     assert!(!text.contains("struct MemInfo"), "{text}");
+}
+
 /// A materialized boolean diamond `if (c1) { v = 0; } else { v = e; } if (v == 0) { A } else { B }`
 /// (common for range-guarded bitset checks and unoptimized short-circuit `&&`/`||`) fuses into a
 /// single short-circuit `if` when `v` is read only by the second condition, while keeping the

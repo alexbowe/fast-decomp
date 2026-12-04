@@ -877,11 +877,13 @@ impl Session {
         let mut unlifted = Vec::new();
         let mut diagnostics = Vec::new();
         let mut busy = Duration::ZERO;
+        let mut workers_to_drop = Vec::with_capacity(slots.len());
         for slot in slots {
             let slot = slot.into_inner().unwrap_or_else(|e| e.into_inner());
             slot.worker.unlifted(&mut unlifted);
             diagnostics.extend(slot.diagnostics);
             busy += slot.busy;
+            workers_to_drop.push(slot.worker);
         }
         // A function's diagnostics are those of the run that printed its text: a function the
         // second pass printed again has its last run's, never its first text's (which functions
@@ -892,7 +894,6 @@ impl Session {
                 diagnostics.extend(diags.into_vec().into_iter().map(|d| (id, d)));
             }
         }
-        drop(demand_records);
         timeline.mark("workers dropped");
         checkpoint(&mut memory, "workers dropped");
 
@@ -993,6 +994,8 @@ impl Session {
         };
         let mut caller_lines: Vec<(usize, String)> = Vec::new();
         let rest = |stats: &mut RunStats| {
+            drop(workers_to_drop);
+            drop(demand_records);
             stats.set_unlifted(&unlifted);
             stats.fixpoint = rounds.stats();
             stats.recursion = crate::fixpoint::recursive_calls(self, &schedule, &summaries);

@@ -28,19 +28,40 @@ pub(super) fn virtual_calls(func: &Function, abi: &AbiDesc, s: &mut TypeScratch,
             else {
                 continue;
             };
-            let Some((vptr, slot)) = slot_load(func, args[0]) else { continue };
-            let Some((object, offset)) = constant_offset(func, func.args(vptr)[0]) else { continue };
-            // The object, or a pointer into it (the subobject whose table it is), is `this`.
-            let passed = receiver == object
-                || receiver == func.args(vptr)[0]
-                || constant_offset(func, receiver).is_some_and(|(base, _)| base == object);
-            if !passed {
-                continue;
+            if let Some((vptr, slot)) = slot_load(func, args[0]) {
+                let Some((object, offset)) = constant_offset(func, func.args(vptr)[0]) else { continue };
+                // The object, or a pointer into it (the subobject whose table it is), is `this`.
+                let passed = receiver == object
+                    || receiver == func.args(vptr)[0]
+                    || constant_offset(func, receiver).is_some_and(|(base, _)| base == object);
+                if !passed {
+                    continue;
+                }
+                let exact = stored_vptr(func, abi.sp, vptr, object, offset);
+                out.vcalls.push(VirtualCall { call, receiver, object, offset, slot, class: None, exact });
+                let root = find(&mut s.parent, vptr.as_u32());
+                s.vptr_roots.push(root);
+            } else if func.op(args[0]) == Op::Load
+                && func.ty(args[0]).bits() == 64
+                && let Some(addr) = func.const_u64(func.args(args[0])[0])
+                && let Some((object, offset)) = constant_offset(func, receiver)
+                && let Some(table) = stored_vptr(func, abi.sp, args[0], object, offset)
+                && let Some(byte) = addr.checked_sub(table)
+                && byte.is_multiple_of(8)
+                && byte / 8 < MAX_SLOT
+            {
+                // Store-to-load forwarding turned `load(object + offset)` into the stored table
+                // constant, leaving `load(const(table + 8*k))` as the call target.
+                out.vcalls.push(VirtualCall {
+                    call,
+                    receiver,
+                    object,
+                    offset,
+                    slot: (byte / 8) as u32,
+                    class: None,
+                    exact: Some(table),
+                });
             }
-            let exact = stored_vptr(func, abi.sp, vptr, object, offset);
-            out.vcalls.push(VirtualCall { call, receiver, object, offset, slot, class: None, exact });
-            let root = find(&mut s.parent, vptr.as_u32());
-            s.vptr_roots.push(root);
         }
     }
     s.vptr_roots.sort_unstable();
