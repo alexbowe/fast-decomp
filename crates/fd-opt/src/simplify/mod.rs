@@ -142,6 +142,9 @@ pub struct SimplifyScratch {
     blocks: Vec<fd_ir::Block>,
     regs: Vec<fd_ir::RegId>,
     operands: Vec<Inst>,
+    /// Reused per-block table of `(address, type, value)` for intra-block store-to-load and
+    /// redundant-load forwarding (`memory.rs`).
+    mem_known: Vec<(Inst, fd_ir::Ty, Inst)>,
     stats: SimplifyStats,
     /// Counts every change made to the function: the clock of `epoch` and `stamp`, and what
     /// phases compare with the value they last finished at.
@@ -257,6 +260,7 @@ pub fn simplify_with(
                 } else {
                     let _t = fd_core::phase!("simplify.cse");
                     simplifier.common_subexpressions();
+                    simplifier.forward_local_loads();
                 }
             }
             if simplifier.s.work.is_empty() && !simplifier.s.cfg_dirty && !simplifier.s.params_dirty {
