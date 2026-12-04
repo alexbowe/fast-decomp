@@ -140,6 +140,10 @@ bytes from their table.
 - **Referenced** strings: an address some function uses (any kind) in a data section, outside a
   data object symbol, where the bytes up to a terminator are text of at least 2 characters (UTF-8,
   else UTF-16 at an even address). Suffixes of merged strings count where they are referenced.
+  In a non-writable code section (outside function entries), referenced literals preceded by a
+  12-byte compile-time `StrRec` header (`code_page`, `elem_size`, `ref_cnt = -1`, `length` matching
+  the NUL-terminated UTF-16LE or UTF-8 text — as emitted by Delphi / C++Builder) also count as
+  read-only referenced strings (`code_string_at`).
 - **Scanned** strings (listed with `referenced no`): runs nobody references that are *plausible*:
   an ASCII letter, and at least half the characters letters, digits or spaces.
 - The emitter's `string_literal` answers from the runs: a UTF-8 run (or a suffix of one, at a

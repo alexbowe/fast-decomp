@@ -383,8 +383,8 @@ impl fd_emit::Names for EmitNames<'_> {
                 if self.uses.binary_search_by_key(&va.0, |u| u.va).is_err() {
                     return None;
                 }
-                match fd_data::index::string_at(view, va.0) {
-                    Some((len, fd_data::Encoding::Utf8)) if fd_data::index::read_only_data(view, va.0) => {
+                match fd_data::index::read_only_string_at(view, va.0) {
+                    Some((len, fd_data::Encoding::Utf8)) if (len as usize) <= fd_data::index::MAX_LITERAL => {
                         view.bytes_from(va.0).get(..len as usize)?
                     }
                     _ => return None,
@@ -403,16 +403,16 @@ impl fd_emit::Names for EmitNames<'_> {
     }
 
     /// A UTF-16LE string of the data index that this function uses as an address, in read-only
-    /// data (the emitter prints `u"..."`).
+    /// data or as a headered literal in non-writable code (the emitter prints `u"..."`).
     fn wide_literal(&self, va: Va) -> Option<&[u8]> {
         if self.program.function_at(va).is_some() || self.uses.binary_search_by_key(&va.0, |u| u.va).is_err()
         {
             return None;
         }
         let view = self.data.view;
-        match fd_data::index::string_at(view, va.0) {
+        match fd_data::index::read_only_string_at(view, va.0) {
             Some((len, fd_data::Encoding::Utf16))
-                if fd_data::index::read_only_data(view, va.0)
+                if (len as usize) <= fd_data::index::MAX_LITERAL
                     && !fd_data::index::used_as_table(
                         self.uses,
                         va.0,

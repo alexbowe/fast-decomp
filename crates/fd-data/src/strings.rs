@@ -140,7 +140,7 @@ pub fn utf8_char(bytes: &[u8]) -> Option<usize> {
     (!c.is_control()).then_some(n)
 }
 
-fn utf16_unit(unit: u16) -> bool {
+pub(crate) fn utf16_unit(unit: u16) -> bool {
     matches!(unit, 0x09 | 0x0a | 0x0d | 0x20..=0x7e | 0xa0..=0xff)
 }
 

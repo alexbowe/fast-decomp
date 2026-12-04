@@ -53,6 +53,79 @@ pub fn read_only_data(view: &View<'_>, va: u64) -> bool {
         && view.region_at(va).is_some_and(|r| r.perm.readable() && !r.perm.writable())
 }
 
+/// A read-only string literal embedded in a non-writable code section with a 12-byte compile-time
+/// `StrRec` header immediately before `va` (Delphi / C++Builder `UnicodeString` and `AnsiString` /
+/// `UTF8String` constants):
+///
+/// `va - 12`: `u16 code_page`, `u16 elem_size`, `i32 ref_cnt` (`-1` for literals), `u32 length`
+/// (in code units), followed at `va` by `length` valid text units and a NUL terminator.
+pub fn code_string_at(view: &View<'_>, va: u64) -> Option<(u32, Encoding)> {
+    let section = view.section_at(va)?;
+    if section.kind != SectionKind::Code || view.is_function(va) {
+        return None;
+    }
+    let region = view.region_at(va)?;
+    if !region.perm.readable() || region.perm.writable() {
+        return None;
+    }
+    let hdr_va = va.checked_sub(12)?;
+    if hdr_va < section.va {
+        return None;
+    }
+    let mut hdr = [0u8; 12];
+    view.read(hdr_va, &mut hdr)?;
+    let code_page = u16::from_le_bytes([hdr[0], hdr[1]]);
+    let elem_size = u16::from_le_bytes([hdr[2], hdr[3]]);
+    let ref_cnt = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let units = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if ref_cnt != -1 || units == 0 {
+        return None;
+    }
+    match (elem_size, code_page) {
+        (2, 1200) => {
+            if !va.is_multiple_of(2) {
+                return None;
+            }
+            let byte_len = units.checked_mul(2)?;
+            if byte_len > MAX_RUN {
+                return None;
+            }
+            let bytes = view.bytes_from(va).get(..(byte_len as usize).checked_add(2)?)?;
+            let (body, term) = bytes.split_at(byte_len as usize);
+            if term != [0, 0] {
+                return None;
+            }
+            if body.as_chunks::<2>().0.iter().all(|&p| strings::utf16_unit(u16::from_le_bytes(p))) {
+                Some((byte_len, Encoding::Utf16))
+            } else {
+                None
+            }
+        }
+        (1, 0 | 1252 | 65001) => {
+            if !(MIN_REFERENCED..=MAX_RUN).contains(&units) {
+                return None;
+            }
+            let bytes = view.bytes_from(va).get(..(units as usize).checked_add(1)?)?;
+            let (body, term) = bytes.split_at(units as usize);
+            if term != [0] {
+                return None;
+            }
+            let mut i = 0;
+            while i < body.len() {
+                i += strings::utf8_char(&body[i..])?;
+            }
+            Some((units, Encoding::Utf8))
+        }
+        _ => None,
+    }
+}
+
+/// A read-only string literal at `va`, either in a read-only data section ([`string_at`]) or as a
+/// headered string constant embedded in a non-writable code section ([`code_string_at`]).
+pub fn read_only_string_at(view: &View<'_>, va: u64) -> Option<(u32, Encoding)> {
+    if read_only_data(view, va) { string_at(view, va) } else { code_string_at(view, va) }
+}
+
 /// The string that starts at `va`, read from the image: a UTF-8 text of at least
 /// [`MIN_REFERENCED`] characters up to a NUL, else (at an even address) a UTF-16LE one; its
 /// length in bytes.
@@ -391,6 +464,12 @@ fn classify_as(view: &View<'_>, va: u64, kinds: RefKinds, widths: u8, text: bool
                 return Target::String(StringEntry { va, len, encoding, referenced: true, writable });
             }
         }
+        SectionKind::Code if text && symbol.is_none() => {
+            if let Some((len, encoding)) = code_string_at(view, va) {
+                return Target::String(StringEntry { va, len, encoding, referenced: true, writable: false });
+            }
+            return Target::Other;
+        }
         SectionKind::ReadOnlyData | SectionKind::Data | SectionKind::Bss => {}
         _ => return Target::Other,
     }
@@ -525,5 +604,67 @@ mod tests {
         let data = view(b"", b"writable\0");
         let statics = Statics::build(&data);
         assert_eq!(statics.string_literal(&data, 0x3000), None, "writable data can change");
+    }
+
+    #[test]
+    fn code_section_headered_literals() {
+        fn push_strrec_utf16(buf: &mut Vec<u8>, text: &str, ref_cnt: i32) -> u64 {
+            while !buf.len().is_multiple_of(2) {
+                buf.push(0);
+            }
+            let units: Vec<u16> = text.encode_utf16().collect();
+            buf.extend_from_slice(&1200u16.to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&ref_cnt.to_le_bytes());
+            buf.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            let va = 0x1000 + buf.len() as u64;
+            for u in units {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            va
+        }
+
+        let mut code = vec![0x90u8; 16];
+        let u16_va = push_strrec_utf16(&mut code, "Hello World", -1);
+        let one_char_va = push_strrec_utf16(&mut code, "X", -1);
+        let bad_ref_va = push_strrec_utf16(&mut code, "NotLiteral", 1);
+
+        // UTF-8 StrRec literal (code_page = 65001, elem_size = 1, ref_cnt = -1).
+        code.extend_from_slice(&65001u16.to_le_bytes());
+        code.extend_from_slice(&1u16.to_le_bytes());
+        code.extend_from_slice(&(-1i32).to_le_bytes());
+        code.extend_from_slice(&5u32.to_le_bytes());
+        let u8_va = 0x1000 + code.len() as u64;
+        code.extend_from_slice(b"alpha\0");
+
+        let v = View::new(0x1000)
+            .with_region(0x1000, code.len() as u64, &code, Perm::R.union(Perm::X))
+            .with_section(".text", 0x1000, code.len() as u64, SectionKind::Code)
+            .with_function(0x1000);
+
+        assert_eq!(code_string_at(&v, u16_va), Some((22, Encoding::Utf16)));
+        assert_eq!(read_only_string_at(&v, u16_va), Some((22, Encoding::Utf16)));
+        assert_eq!(code_string_at(&v, one_char_va), Some((2, Encoding::Utf16)));
+        assert_eq!(code_string_at(&v, u8_va), Some((5, Encoding::Utf8)));
+        assert_eq!(code_string_at(&v, bad_ref_va), None, "non-literal ref_cnt rejected");
+        assert_eq!(code_string_at(&v, 0x1000), None, "function entry and section start rejected");
+        assert_eq!(code_string_at(&v, 4), None, "no underflow on tiny address");
+
+        assert_eq!(
+            classify(&v, u16_va, RefKinds::ARG, 0),
+            Target::String(StringEntry {
+                va: u16_va,
+                len: 22,
+                encoding: Encoding::Utf16,
+                referenced: true,
+                writable: false,
+            })
+        );
+        // Writable code section is rejected.
+        let rw = View::new(0x1000)
+            .with_region(0x1000, code.len() as u64, &code, Perm::R.union(Perm::W).union(Perm::X))
+            .with_section(".text", 0x1000, code.len() as u64, SectionKind::Code);
+        assert_eq!(code_string_at(&rw, u16_va), None);
     }
 }
