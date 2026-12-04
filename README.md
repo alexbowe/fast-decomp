@@ -1,6 +1,6 @@
 # fast-decomp
 
-**200–540× faster than Ghidra on whole-program x86-64 decompilation.**
+**200–540× faster than Ghidra and 31–186× faster than 16-worker parallel IDA Pro 9.3 on whole-program x86-64 decompilation.**
 
 fast-decomp is a static decompiler for x86-64 programs, written in Rust. It turns every function
 of a PE or ELF executable into C-like pseudocode, fast enough for whole games (the 137,813
@@ -229,6 +229,26 @@ decompiler thread on OpenTTD. Method, caveats and every other measure:
 - **Where Ghidra is ahead.** Shorter text; `void` functions recognised more often; library
   functions named for more toolsets; exception handlers shown in their function; x87 and
   AVX-512; dozens of architectures; a GUI and a debugger.
+
+## Compared with IDA Pro 9.3
+
+IDA Professional 9.3 + Hex-Rays 9.3.0.260213 parallelized across 16 `idat` workers (1× `-P`
+uncompressed `.i64` auto-analysis + 16 disjoint `decompile_many` shards) against `fast-decomp
+export --single-file` (`bench-max`, 32 threads) on the same stripped Windows x64 PE binaries
+(Ryzen 9 9950X3D, 16c/32t, 64 GB RAM):
+
+| Binary | IDA Pro 9.3 (16 workers) | fast-decomp | Speedup |
+| --- | --- | --- | ---: |
+| Ninja 1.12.1 (MSVC) | 8.2 s, 2.1 GB | 0.26 s, 117 MB | **31×** |
+| SQLite 3.54.1 (MSVC) | 106 s, 3.5 GB | 0.57 s, 337 MB | **186×** |
+| SuperMemo 20 (Delphi) | 148 s, 8.6 GB | 1.24 s, 479 MB | **119×** |
+| OpenTTD 14.1 (MSVC) | 149 s, 9.4 GB | 1.50 s, 569 MB | **99×** |
+
+Standard single-process IDA Pro 9.3 took 19.4 s on Ninja (73× slower) and ~445 s on SuperMemo 20
+(~358× slower). Method, phase breakdowns, matched-function quality metrics, and where Hex-Rays is
+ahead (tighter C expressions, `for` loops, array indexing, type libraries, GUI/multi-arch):
+[BENCHMARK-IDA.md](docs/BENCHMARK-IDA.md). Reproduce with
+`python scripts/bench/bench.py --preset sqlite --preset openttd --ida <path-to-ida>`.
 
 ## Limits
 
