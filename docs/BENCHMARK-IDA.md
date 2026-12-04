@@ -16,16 +16,21 @@ auto-analysis once with `-P` (uncompressed `.i64`, skipping zlib compression), c
 per shard, and runs **16 parallel `idat` workers** over disjoint `uvalvec_t` function subsets.
 Peak memory is measured with a shared Windows Job Object covering all concurrent processes.
 
-| Binary | Size | IDA Pro 9.3 (16 parallel workers): wall, peak RSS, funcs | fast-decomp (`bench-max`, 32t): wall (median of 3), peak RSS, funcs | Speedup (vs 16w IDA) |
-| --- | ---: | --- | --- | ---: |
-| Ninja 1.12.1 (`ninja.exe`, MSVC) | 0.54 MB | 8.19 s, 2.1 GB, 1,105 | 0.26 s, 117 MB, 2,115 | **31×** |
-| SQLite 3.54.1 (`sqlite3.exe`, MSVC) | 4.10 MB | 105.88 s, 3.5 GB, 9,091 | 0.57 s, 337 MB, 12,633 | **186×** |
-| SuperMemo 20 (`sm20.exe`, Delphi) | 26.64 MB | 148.14 s, 8.6 GB, 45,929 | 1.24 s, 479 MB, 55,066 | **119×** |
-| OpenTTD 14.1 (`openttd.exe`, MSVC) | 14.41 MB | 148.76 s, 9.4 GB, 85,248 | 1.50 s, 569 MB, 112,486 | **99×** |
+| Binary | fast-decomp | IDA Pro 9.3 (16w) | IDA Pro 9.3 (1w) |
+| --- | ---: | ---: | ---: |
+| Ninja 1.12.1 (`ninja.exe`, 0.54 MB) | 0.26 s | 8.19 s (31×) | 19.37 s (73×) |
+| SQLite 3.54.1 (`sqlite3.exe`, 4.10 MB) | 0.57 s | 105.88 s (186×) | — |
+| SuperMemo 20 (`sm20.exe`, 26.64 MB) | 1.24 s | 148.14 s (119×) | ~445 s (~358×) |
+| OpenTTD 14.1 (`openttd.exe`, 14.41 MB) | 1.50 s | 148.76 s (99×) | — |
 
-For reference, standard **single-process** IDA Pro 9.3 (`idat -A -c` + `decompile_many`, excluding
-IDB save via `DBFL_KILL`) took **19.37 s** on `ninja.exe` (73× slower than fast-decomp) and
-**~445 s** (`76 s` auto-analysis + `359 s` `decompile_many`) on `sm20.exe` (**~358× slower**).
+Peak memory and functions decompiled:
+
+| Binary | fast-decomp RAM | IDA 16w RAM | fast-decomp funcs | IDA 16w funcs |
+| --- | ---: | ---: | ---: | ---: |
+| `ninja.exe` | 117 MB | 2.1 GB (18×) | 2,115 | 1,105 |
+| `sqlite3.exe` | 337 MB | 3.5 GB (10×) | 12,633 | 9,091 |
+| `sm20.exe` | 479 MB | 8.6 GB (18×) | 55,066 | 45,929 |
+| `openttd.exe` | 569 MB | 9.4 GB (16×) | 112,486 | 85,248 |
 
 ### Phase breakdown (16-worker IDA vs fast-decomp)
 

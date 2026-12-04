@@ -237,12 +237,12 @@ uncompressed `.i64` auto-analysis + 16 disjoint `decompile_many` shards) against
 export --single-file` (`bench-max`, 32 threads) on the same stripped Windows x64 PE binaries
 (Ryzen 9 9950X3D, 16c/32t, 64 GB RAM):
 
-| Binary | IDA Pro 9.3 (16 workers) | fast-decomp | Speedup |
-| --- | --- | --- | ---: |
-| Ninja 1.12.1 (MSVC) | 8.2 s, 2.1 GB | 0.26 s, 117 MB | **31×** |
-| SQLite 3.54.1 (MSVC) | 106 s, 3.5 GB | 0.57 s, 337 MB | **186×** |
-| SuperMemo 20 (Delphi) | 148 s, 8.6 GB | 1.24 s, 479 MB | **119×** |
-| OpenTTD 14.1 (MSVC) | 149 s, 9.4 GB | 1.50 s, 569 MB | **99×** |
+| Binary | fast-decomp | IDA Pro 9.3 (16w) |
+| --- | ---: | ---: |
+| Ninja 1.12.1 (MSVC) | 0.26 s | 8.19 s (31×) |
+| SQLite 3.54.1 (MSVC) | 0.57 s | 105.88 s (186×) |
+| SuperMemo 20 (Delphi) | 1.24 s | 148.14 s (119×) |
+| OpenTTD 14.1 (MSVC) | 1.50 s | 148.76 s (99×) |
 
 Standard single-process IDA Pro 9.3 took 19.4 s on Ninja (73× slower) and ~445 s on SuperMemo 20
 (~358× slower). Method, phase breakdowns, matched-function quality metrics, and where Hex-Rays is

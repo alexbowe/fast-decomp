@@ -633,20 +633,29 @@ def main():
         json.dump(summary, fp, indent=2)
     print(f"\nSaved full results to {out_json}")
 
-    # Compact Markdown summary table
-    print("\n| Binary | Tool | Wall (s) | Speedup vs FD | Funcs | Lines | Gotos/100f | Peak RSS (MB) |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|")
+    # Compact Markdown summary table: Binary | fast-decomp | <each other tool>
+    tool_cols = []
     for b in summary["binaries"]:
-        fd_w = b["results"][0].get("wall_s") or 1e-9
         for r in b["results"]:
-            if "wall_s" not in r:
-                continue
-            o = r.get("output", {})
-            sp = f"{r['wall_s']/fd_w:.1f}x" if r["tool"] != "fast-decomp" else "1.0x"
-            rss = f"{r['peak_rss_mb']:.0f}" if r.get("peak_rss_mb") else "-"
-            print(f"| {b['name']} | {r['tool']} | {r['wall_s']:.2f} | {sp} | "
-                  f"{o.get('funcs_printed',0):,} | {o.get('lines',0):,} | "
-                  f"{o.get('gotos_per_100_funcs',0):.1f} | {rss} |")
+            if r["tool"] != "fast-decomp" and "wall_s" in r and r["tool"] not in tool_cols:
+                tool_cols.append(r["tool"])
+
+    header = ["Binary", "fast-decomp"] + tool_cols
+    print("\n| " + " | ".join(header) + " |")
+    print("| " + " | ".join(["---"] + ["---:"] * (len(header) - 1)) + " |")
+    for b in summary["binaries"]:
+        by_tool = {r["tool"]: r for r in b["results"] if "wall_s" in r}
+        fd_w = by_tool.get("fast-decomp", {}).get("wall_s")
+        row = [b["name"], f"{fd_w:.2f} s" if fd_w is not None else "—"]
+        for t in tool_cols:
+            r = by_tool.get(t)
+            if not r:
+                row.append("—")
+            elif fd_w:
+                row.append(f"{r['wall_s']:.2f} s ({r['wall_s']/fd_w:.0f}x)")
+            else:
+                row.append(f"{r['wall_s']:.2f} s")
+        print("| " + " | ".join(row) + " |")
 
 
 if __name__ == "__main__":
