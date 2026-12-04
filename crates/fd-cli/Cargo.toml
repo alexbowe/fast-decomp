@@ -18,13 +18,16 @@ name = "fast-decomp"
 path = "src/main.rs"
 
 [features]
-default = ["msvc-signatures"]
+default = ["msvc-signatures", "mimalloc"]
 # The shipped signature files derived from Microsoft's runtime code (crates/fd-libid): build
 # with `--no-default-features` to leave them out.
 msvc-signatures = ["fd-pipeline/msvc-signatures"]
+# Use mimalloc as the global allocator (faster multi-threaded allocation, especially on Windows).
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 fd-pipeline = { workspace = true, default-features = false }
+mimalloc = { workspace = true, optional = true }
 regex-lite.workspace = true
 
 [dev-dependencies]

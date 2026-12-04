@@ -4,6 +4,10 @@
 //! dependency.
 
 use std::collections::BTreeMap;
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;

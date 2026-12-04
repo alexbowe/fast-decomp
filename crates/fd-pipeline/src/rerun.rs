@@ -70,15 +70,23 @@ impl<'a> Pass<'a> {
                     scope.spawn(|_| this.work(process));
                 }
                 // On this thread: the solve (the spawned workers take the others; this one joins
-                // them when it is done). A panic in it still releases the workers, which would
-                // otherwise wait for the solution forever, before it goes on up.
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(solve)) {
-                    Ok((solution, more)) => this.solved(solution, more),
-                    Err(payload) => {
-                        this.solved(FlowSolution::default(), Vec::new());
-                        std::panic::resume_unwind(payload);
+                // them when it is done). The drop guard releases the waiting workers even if
+                // `solve` unwinds, so they never deadlock waiting for the solution.
+                struct SolvedGuard<'a> {
+                    pass: &'a Pass<'a>,
+                    done: bool,
+                }
+                impl Drop for SolvedGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.done {
+                            self.pass.solved(FlowSolution::default(), Vec::new());
+                        }
                     }
                 }
+                let mut guard = SolvedGuard { pass: this, done: false };
+                let (solution, more) = solve();
+                guard.done = true;
+                this.solved(solution, more);
             })
         });
         let Pass { solution, .. } = self;
@@ -210,6 +218,7 @@ mod tests {
 
     /// A panic in the solve reaches the caller (the threads waiting for the solution are
     /// released, nothing hangs).
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_panicking_solve_does_not_hang() {
         let durations: Vec<AtomicU64> = (0..8).map(|_| AtomicU64::new(0)).collect();

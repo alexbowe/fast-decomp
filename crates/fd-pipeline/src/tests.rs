@@ -125,6 +125,7 @@ fn fixture_session(jobs: usize) -> Option<Session> {
     Some(crate::open(path, &Options { jobs, ..Options::default() }).expect("open the fixture"))
 }
 
+#[cfg(panic = "unwind")]
 #[test]
 fn a_panic_is_isolated_and_reported() {
     let Some(session) = fixture_session(2) else { return };

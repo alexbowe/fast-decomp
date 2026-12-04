@@ -519,6 +519,11 @@ impl Server {
     /// Opens FILE and analyses the whole program (progress on standard error).
     pub(crate) fn open(args: &Args) -> Result<Server, Failure> {
         let options = args.options()?;
+        if cfg!(panic = "abort") {
+            eprintln!(
+                "fast-decomp: warning: built with panic=abort; per-request panic isolation is disabled"
+            );
+        }
         let dir = match args.value("--project") {
             Some(d) => PathBuf::from(d),
             None => fd_project::default_dir(Path::new(&args.file)),

@@ -16,6 +16,7 @@ executable except where noted.
 | `msvc-demangler` | 0.11.0 | MIT/NCSA (contains code derived from LLVM; ships `LICENSE.MIT` and `LICENSE.LLVM`) | demangling MSVC names (`fd-names`) |
 | `rustc-demangle` | 0.1.28 | MIT/Apache-2.0 | demangling Rust names (`fd-names`) |
 | `memmap2` | 0.9.12 | MIT OR Apache-2.0 | mapping the input file (`fd-image`) |
+| `mimalloc` / `libmimalloc-sys` | 0.1.52 | MIT | optional default-on global allocator (`fd-cli`, feature `mimalloc`) |
 | `rayon` | 1.12.0 | MIT OR Apache-2.0 | parallelism |
 | `rayon-core` | 1.13.0 | MIT OR Apache-2.0 | (rayon) |
 | `crossbeam-deque` | 0.8.8 | MIT OR Apache-2.0 | (rayon) |
