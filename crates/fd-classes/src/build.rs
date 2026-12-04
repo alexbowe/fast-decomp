@@ -13,8 +13,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::code::{self, Base as StoreBase, Callee, CodeFacts, Event, Val};
 use crate::rtti::{self, Layout, Rtti};
 use crate::{
-    Base, Class, ClassId, ClassIndex, ClassTable, DerivedName, Hierarchy, MethodKind, NameSource, Role, Slot,
-    Stats, Status, Structor, StructorEvidence, StructorKind,
+    Base, Class, ClassField, ClassId, ClassIndex, ClassTable, DerivedName, Hierarchy, MethodKind, NameSource,
+    Role, Slot, Stats, Status, Structor, StructorEvidence, StructorKind,
 };
 
 /// What the model is built from.
@@ -43,11 +43,7 @@ impl Default for BuildOptions {
 }
 
 /// Which ABI's tables.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Abi {
-    Itanium,
-    Msvc,
-}
+pub(crate) use crate::rtti::Abi;
 
 /// A table of the image the model uses (an index into `Vtables::tables`), with what grouping
 /// needs.
@@ -190,7 +186,7 @@ pub(crate) fn build(input: &Input<'_>) -> ClassIndex {
     let strong = Evidence(Evidence::METADATA.0 | Evidence::CODE.0);
     let mut infos: Vec<TableInfo> = Vec::new();
     for (i, t) in vt.tables.iter().enumerate() {
-        if !t.evidence.intersects(strong) || t.len == 0 {
+        if !t.evidence.intersects(strong) || (t.len == 0 && !t.evidence.contains(Evidence::DELPHI)) {
             continue;
         }
         let from_code = !t.evidence.intersects(Evidence::METADATA);
@@ -203,6 +199,7 @@ pub(crate) fn build(input: &Input<'_>) -> ClassIndex {
                 None => continue,
             },
             Abi::Itanium => (t.offset_to_top.saturating_neg(), t.typeinfo),
+            Abi::Delphi => (0, t.typeinfo),
         };
         infos.push(TableInfo {
             vtable: i as u32,
@@ -249,6 +246,7 @@ pub(crate) fn build(input: &Input<'_>) -> ClassIndex {
                 let cols: Vec<u64> = infos.iter().map(|t| vt.tables[t.vtable as usize].typeinfo).collect();
                 rtti::read_msvc(view, &cols)
             }
+            Abi::Delphi => rtti::read_delphi(view, &roots),
         }
     };
     stats.rtti_rejected = u64::from(rtti.rejected);
@@ -376,7 +374,7 @@ pub(crate) fn build(input: &Input<'_>) -> ClassIndex {
                     (false, _) => b.offset,
                     // Itanium: the offset is where the primary vtable holds the base's offset.
                     (true, Abi::Itanium) => vbase_offset(view, &ctx, c, b.offset),
-                    (true, Abi::Msvc) => None,
+                    (true, Abi::Msvc | Abi::Delphi) => None,
                 };
                 edges[c].push(Base {
                     class: base,
@@ -434,7 +432,7 @@ pub(crate) fn build(input: &Input<'_>) -> ClassIndex {
     // 8. Names, the derived lists, roles.
     let _t = fd_core::phase!("classes.names");
     let t2 = fd_core::phase!("classes.class_names");
-    let names = class_names(view, vt, &infos, &protos, &rtti);
+    let names = class_names(view, vt, &infos, &protos, &rtti, abi);
     drop(t2);
     let mut classes: Vec<Class> = Vec::with_capacity(n);
     let mut bases_flat = Vec::new();
@@ -486,6 +484,7 @@ pub(crate) fn build(input: &Input<'_>) -> ClassIndex {
             derived: d0..derived_flat.len() as u32,
             tables: range,
             structors: structor_ranges[c].clone(),
+            fields: 0..0,
         });
     }
     let mut roles: Vec<(u64, Role)> = Vec::new();
@@ -525,10 +524,18 @@ pub(crate) fn build(input: &Input<'_>) -> ClassIndex {
         by_address,
         roles,
         names: Vec::new(),
+        method_names: Vec::new(),
+        fields: Vec::new(),
+        field_names: Vec::new(),
+        abi,
         stats,
     };
     let t2 = fd_core::phase!("classes.derived_names");
     index.names = derived_names(&index);
+    if abi == Abi::Delphi {
+        add_delphi_methods(view, program, &protos, &edges, &mut index);
+        add_delphi_fields(view, &protos, &mut index);
+    }
     drop(t2);
     index.stats = counts(&index, stats);
     index
@@ -539,6 +546,9 @@ pub(crate) fn build(input: &Input<'_>) -> ClassIndex {
 /// data), that imports or exports MSVC-decorated names or imports the MSVC C++ runtime, or
 /// that Microsoft's linker wrote; else Itanium (ELF, and mingw's PE images).
 fn abi_of(image: &Image, vt: &Vtables) -> Abi {
+    if vt.tables.iter().any(|t| t.evidence.contains(Evidence::DELPHI)) {
+        return Abi::Delphi;
+    }
     if vt.tables.iter().any(|t| t.evidence.contains(Evidence::MSVC)) {
         return Abi::Msvc;
     }
@@ -699,9 +709,10 @@ fn join_null_slots(
         renumber[k] = Some(out.len() as u32);
         k += 1;
         // The words in front of an address point that belong to its table: the offset-to-top and
-        // typeinfo (Itanium), the locator (MSVC).
+        // typeinfo (Itanium), the locator (MSVC). Delphi VMTs have exact user-slot lengths and are
+        // never split by null slots.
         let header = if abi == Abi::Itanium { 16 } else { 8 };
-        if rtti_image || t.symbol || t.from_code {
+        if abi != Abi::Delphi && (rtti_image || t.symbol || t.from_code) {
             // The words after the run, up to the next table that is not a fragment.
             let mut at = t.address + 8 * u64::from(t.len);
             let mut pending: Vec<u64> = Vec::new();
@@ -1353,7 +1364,7 @@ fn slot_model(ctx: &Ctx<'_>, edges: &[Vec<Base>]) -> (Vec<ClassTable>, Vec<Slot>
                     let owner = match (owner, ctx.abi) {
                         (Some(o), _) => Some(o),
                         (None, Abi::Itanium) => chain.first().copied().filter(|&b| ctx.primary(b).is_some()),
-                        (None, Abi::Msvc) => Some(class),
+                        (None, Abi::Msvc | Abi::Delphi) => Some(class),
                     };
                     slot.owner = owner;
                     if owner.is_none() {
@@ -1455,6 +1466,9 @@ fn destructor_slots(
     ctx: &Ctx<'_>,
     edges: &[Vec<Base>],
 ) -> FxHashMap<(ClassId, i64, u32), (MethodKind, Status)> {
+    if ctx.abi == Abi::Delphi {
+        return FxHashMap::default();
+    }
     let program = ctx.input.program;
     let facts = ctx.facts;
     let n = ctx.protos.len();
@@ -1544,6 +1558,7 @@ fn destructor_slots(
                         }
                         1
                     }
+                    Abi::Delphi => continue,
                 };
                 *scores.entry((introducer(&chain, s), s)).or_default() += score;
             }
@@ -1578,6 +1593,7 @@ fn destructor_slots(
                 list.push((s + 1, MethodKind::DeletingDestructor, Status::Likely));
             }
             Abi::Msvc => list.push((s, MethodKind::DeletingDestructor, Status::Likely)),
+            Abi::Delphi => {}
         }
     }
     let mut out = FxHashMap::default();
@@ -1613,6 +1629,36 @@ fn destructor_slots(
 /// Constructor and destructor candidates: the functions that store one of a class's vtables
 /// into `this` (see `docs/internals/CLASSES.md`, "Constructors and destructors").
 fn structors(ctx: &Ctx<'_>, tables: &[ClassTable], slots: &[Slot]) -> Vec<Structor> {
+    if ctx.abi == Abi::Delphi {
+        let view = ctx.input.view;
+        let program = ctx.input.program;
+        let mut out = Vec::new();
+        for (c, p) in ctx.protos.iter().enumerate() {
+            if p.type_info == 0 {
+                continue;
+            }
+            let Some(f) = rtti::delphi_destroy(view, p.type_info) else { continue };
+            if program.function_at(Va(f)).is_none() {
+                continue;
+            }
+            // Only claim `Destroy` on classes that introduce or override it (not inherited).
+            let inherited = rtti::delphi_parent(view, p.type_info)
+                .and_then(|parent| rtti::delphi_destroy(view, parent))
+                == Some(f);
+            if inherited {
+                continue;
+            }
+            out.push(Structor {
+                function: f,
+                class: ClassId(c as u32),
+                kind: StructorKind::Destructor,
+                evidence: StructorEvidence::SLOT,
+                number: 1,
+            });
+        }
+        out.sort_by_key(|s| (s.class, s.kind, s.function));
+        return out;
+    }
     let facts = ctx.facts;
     // Destructor slots' functions, and every slot function.
     let mut dtor_slot: FxHashMap<u64, (ClassId, MethodKind)> = FxHashMap::default();
@@ -1785,6 +1831,20 @@ fn for_each_allocation(ctx: &Ctx<'_>, events: &[Event], mut f: impl FnMut(u32, A
 /// dropped.
 fn sizes(ctx: &Ctx<'_>, structors: &[Structor], edges: &[Vec<Base>]) -> Vec<Option<u32>> {
     let n = ctx.protos.len();
+    if ctx.abi == Abi::Delphi {
+        let view = ctx.input.view;
+        return ctx
+            .protos
+            .iter()
+            .map(|p| {
+                (p.type_info != 0)
+                    .then(|| {
+                        rtti::delphi_instance_size(view, p.type_info).and_then(|s| u32::try_from(s).ok())
+                    })
+                    .flatten()
+            })
+            .collect();
+    }
     let facts = ctx.facts;
     let mut from_delete: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut from_new: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -1881,6 +1941,7 @@ fn class_names(
     infos: &[TableInfo],
     protos: &[Proto],
     rtti: &Rtti,
+    abi: Abi,
 ) -> Vec<ClassName_> {
     use rayon::prelude::*;
     // Demangled in parallel, made unique in id order.
@@ -1904,7 +1965,14 @@ fn class_names(
                 }
             }
             let demangled = (!raw.is_empty())
-                .then(|| demangler.rtti_class(&raw).map(|d| (d.full.to_string(), d.ident.to_string())))
+                .then(|| {
+                    let d = if abi == Abi::Delphi {
+                        demangler.delphi_class(&raw)
+                    } else {
+                        demangler.rtti_class(&raw)
+                    };
+                    d.map(|d| (d.full.to_string(), d.ident.to_string()))
+                })
                 .flatten();
             let address = p.tables.first().map_or(p.type_info, |&(_, i)| infos[i as usize].address);
             let (name, ident) = match demangled {
@@ -2041,6 +2109,168 @@ fn derived_names(index: &ClassIndex) -> Vec<(u64, DerivedName)> {
         }
     }
     out
+}
+
+/// Returns whether `ancestor` is `class` or a single-inheritance primary ancestor of `class`.
+fn is_ancestor(edges: &[Vec<Base>], ancestor: ClassId, mut class: ClassId) -> bool {
+    for _ in 0..64 {
+        if class == ancestor {
+            return true;
+        }
+        let Some(next) = edges.get(class.index()).and_then(|list| list.first()).map(|b| b.class) else {
+            return false;
+        };
+        class = next;
+    }
+    false
+}
+
+/// Adds Delphi metadata method names (`vmtMethodTable`, built-in `TObject` system slots,
+/// `vmtTypeInfo` property getters/setters, and `vmtDynamicTable` message/dynamic handlers) to
+/// `index.names` and `index.method_names`, taking precedence over generic `vf<slot>` names while
+/// keeping unambiguous `Destroy` structor names. When a derived class re-publishes an inherited
+/// property getter/setter with the same function and name, ownership resolves to the most-base
+/// ancestor; unrelated collisions (folded bodies) are skipped.
+fn add_delphi_methods(
+    view: &View<'_>,
+    program: &Program,
+    protos: &[Proto],
+    edges: &[Vec<Base>],
+    index: &mut ClassIndex,
+) {
+    // (code_va, priority, class, name) — lower priority number wins:
+    // 0 = published method / built-in TObject slot, 1 = TypeInfo property getter/setter, 2 = dynamic/message.
+    let mut entries: Vec<(u64, u8, ClassId, String)> = Vec::new();
+    for (c, p) in protos.iter().enumerate() {
+        if p.type_info == 0 {
+            continue;
+        }
+        let class = ClassId(c as u32);
+        for (va, name) in rtti::delphi_published_methods(view, p.type_info) {
+            if program.function_at(Va(va)).is_some() {
+                entries.push((va, 0, class, name));
+            }
+        }
+        for (va, name) in rtti::delphi_system_methods(view, p.type_info) {
+            if program.function_at(Va(va)).is_some() {
+                entries.push((va, 0, class, name.to_string()));
+            }
+        }
+        for prop in rtti::delphi_typeinfo_properties(view, p.type_info) {
+            if let Some(va) = prop.getter
+                && program.function_at(Va(va)).is_some()
+            {
+                entries.push((va, 1, class, format!("Get{}", prop.name)));
+            }
+            if let Some(va) = prop.setter
+                && program.function_at(Va(va)).is_some()
+            {
+                entries.push((va, 1, class, format!("Set{}", prop.name)));
+            }
+        }
+        for (va, name) in rtti::delphi_dynamic_methods(view, p.type_info) {
+            if program.function_at(Va(va)).is_some() {
+                entries.push((va, 2, class, name));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    let mut i = 0;
+    let mut added = false;
+    while i < entries.len() {
+        let va = entries[i].0;
+        let mut j = i + 1;
+        while j < entries.len() && entries[j].0 == va {
+            j += 1;
+        }
+        // Restrict to the highest-priority (lowest numeric) tier for this function.
+        let best_prio = entries[i].1;
+        let mut tier_end = i + 1;
+        while tier_end < j && entries[tier_end].1 == best_prio {
+            tier_end += 1;
+        }
+        let tier = &entries[i..tier_end];
+        // Unambiguous if one entry, or all entries share one method name in a single inheritance
+        // chain (e.g. a derived class re-publishing a base property getter/setter).
+        let owner = if tier.len() == 1 {
+            Some((tier[0].2, tier[0].3.as_str()))
+        } else {
+            let name = tier[0].3.as_str();
+            if tier.iter().all(|e| e.3 == name) {
+                tier.iter()
+                    .find(|cand| tier.iter().all(|other| is_ancestor(edges, cand.2, other.2)))
+                    .map(|e| (e.2, name))
+            } else {
+                None
+            }
+        };
+        if let Some((class, name)) = owner {
+            let boxed: Box<str> = name.into();
+            match index.names.binary_search_by_key(&va, |e| e.0) {
+                Ok(pos) => {
+                    if !matches!(index.names[pos].1, DerivedName::Structor { .. }) {
+                        let id = index.method_names.len() as u32;
+                        index.method_names.push(boxed);
+                        index.names[pos].1 = DerivedName::Method { class, name: id };
+                    }
+                }
+                Err(_) => {
+                    let id = index.method_names.len() as u32;
+                    index.method_names.push(boxed);
+                    index.names.push((va, DerivedName::Method { class, name: id }));
+                    added = true;
+                }
+            }
+        }
+        i = j;
+    }
+    if added {
+        index.names.sort_unstable_by_key(|e| e.0);
+    }
+}
+
+/// Populates published object-reference fields (`vmtFieldTable`) and direct property backing
+/// fields (`vmtTypeInfo`) on each Delphi class.
+fn add_delphi_fields(view: &View<'_>, protos: &[Proto], index: &mut ClassIndex) {
+    let by_ti: FxHashMap<u64, ClassId> = protos
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.type_info != 0)
+        .map(|(c, p)| (p.type_info, ClassId(c as u32)))
+        .collect();
+    for (c, p) in protos.iter().enumerate() {
+        if p.type_info == 0 {
+            continue;
+        }
+        // (offset, bits, priority, name, target_vmt): 0 = vmtFieldTable, 1 = vmtTypeInfo backing field.
+        let mut raw: Vec<(u32, u16, u8, String, Option<u64>)> = Vec::new();
+        for (offset, name, target_vmt) in rtti::delphi_published_fields(view, p.type_info) {
+            raw.push((offset, 64, 0, name, target_vmt));
+        }
+        for prop in rtti::delphi_typeinfo_properties(view, p.type_info) {
+            if let Some(offset) = prop.field_offset {
+                raw.push((offset, prop.field_bits, 1, prop.name, prop.field_class_vmt));
+            }
+        }
+        if raw.is_empty() {
+            continue;
+        }
+        raw.sort_by_key(|f| (f.0, f.1, f.2));
+        raw.dedup_by_key(|f| (f.0, f.1));
+        let start = index.fields.len() as u32;
+        for (offset, bits, _, name, target_vmt) in raw {
+            let name_id = index.field_names.len() as u32;
+            index.field_names.push(name.into_boxed_str());
+            let class = target_vmt.and_then(|vmt| by_ti.get(&vmt).copied());
+            index.fields.push(ClassField { offset, bits, name: name_id, class });
+        }
+        let end = index.fields.len() as u32;
+        index.classes[c].fields = start..end;
+    }
 }
 
 fn counts(index: &ClassIndex, mut stats: Stats) -> Stats {

@@ -41,16 +41,18 @@ impl Evidence {
     pub const LAYOUT: Evidence = Evidence(8);
     pub const STORED: Evidence = Evidence(16);
     pub const CODE: Evidence = Evidence(32);
+    pub const DELPHI: Evidence = Evidence(64);
     /// What the image's metadata says (the words in front of the table, a symbol).
-    pub const METADATA: Evidence = Evidence(1 | 2 | 4 | 8);
+    pub const METADATA: Evidence = Evidence(1 | 2 | 4 | 8 | 64);
 
-    pub const NAMES: [(Evidence, &'static str); 6] = [
+    pub const NAMES: [(Evidence, &'static str); 7] = [
         (Evidence::SYMBOL, "symbol"),
         (Evidence::RTTI, "rtti"),
         (Evidence::MSVC, "msvc"),
         (Evidence::LAYOUT, "layout"),
         (Evidence::STORED, "stored"),
         (Evidence::CODE, "code"),
+        (Evidence::DELPHI, "delphi"),
     ];
 
     pub fn contains(self, other: Evidence) -> bool {
@@ -227,6 +229,9 @@ impl Vtables {
             for table in &mut out.tables {
                 table.evidence.0 &= !Evidence::LAYOUT.0;
             }
+        }
+        if options.metadata {
+            find_delphi_vmts(view, &mut out);
         }
         out.index();
         out
@@ -690,6 +695,163 @@ pub fn class_name<'a>(view: &View<'a>, class: ClassName) -> Option<&'a [u8]> {
     }
 }
 
+/// 64-bit Delphi VMT header distances (`vmt - vmtSelfPtr`): 0xc8 on Delphi 10.4+, 0xb0 on XE2–10.3.
+/// Every metadata entry and built-in `TObject` virtual slot sits at a fixed offset from `self_va`.
+const DELPHI_VMT_SELF_OFFSETS: [u64; 2] = [0xc8, 0xb0];
+const DELPHI_OFF_CLASS_NAME: u64 = 0x40;
+const DELPHI_OFF_INSTANCE_SIZE: u64 = 0x48;
+const DELPHI_OFF_SYSTEM_SLOTS: u64 = 0x58;
+const DELPHI_SYSTEM_SLOT_COUNT: u64 = 11;
+const DELPHI_MAX_USER_SLOTS: u64 = 4096;
+
+/// Reads a Delphi ShortString class name at `name_va`: `[len: u8][ascii bytes]`.
+fn delphi_short_name(view: &View<'_>, name_va: u64) -> Option<ClassName> {
+    let bytes = view.bytes_from(name_va);
+    let len = usize::from(*bytes.first()?);
+    if len == 0 {
+        return None;
+    }
+    let text = bytes.get(1..1 + len)?;
+    let first = text[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    if !text.iter().all(|&b| matches!(b, b' '..=b'~') && !b.is_ascii_whitespace()) {
+        return None;
+    }
+    Some(ClassName::Text { va: name_va.checked_add(1)?, len: len as u32 })
+}
+
+/// Validates a candidate 64-bit Delphi VMT at address point `vmt`, returning `(self_va, class)`.
+fn delphi_vmt_name(view: &View<'_>, vmt: u64) -> Option<(u64, ClassName)> {
+    if !vmt.is_multiple_of(8) || view.is_function(vmt) || !read_only(view, vmt) {
+        return None;
+    }
+    let self_va = DELPHI_VMT_SELF_OFFSETS.into_iter().find_map(|off| {
+        let s = vmt.checked_sub(off)?;
+        (read_only(view, s) && pointer(view, s) == Some(vmt)).then_some(s)
+    })?;
+    let inst_size = view.read_u64(self_va + DELPHI_OFF_INSTANCE_SIZE)? as i64;
+    if !(8..=(1 << 24)).contains(&inst_size) {
+        return None;
+    }
+    let name_va = pointer(view, self_va + DELPHI_OFF_CLASS_NAME)?;
+    let class = delphi_short_name(view, name_va)?;
+    // Built-in `TObject` virtual slots live at `self_va + 0x58 .. + 0xb0`.
+    let sys_hits = (0..DELPHI_SYSTEM_SLOT_COUNT)
+        .filter(|&k| is_code_pointer(view, self_va + DELPHI_OFF_SYSTEM_SLOTS + 8 * k))
+        .count();
+    (sys_hits >= 4).then_some((self_va, class))
+}
+
+/// Discovers 64-bit Delphi Virtual Method Tables (which live in `.text` rather than `.rdata`)
+/// and appends them to `out`.
+fn find_delphi_vmts(view: &View<'_>, out: &mut Vtables) {
+    let mut candidates: Vec<u64> = if view.relocatable() {
+        view.pointer_slots()
+            .par_iter()
+            .filter_map(|s| {
+                (s.slot.is_multiple_of(8)
+                    && DELPHI_VMT_SELF_OFFSETS.iter().any(|&off| s.target == s.slot.saturating_add(off)))
+                .then_some(s.target)
+            })
+            .collect()
+    } else {
+        let mut found = Vec::new();
+        for s in
+            view.sections().iter().filter(|s| matches!(s.kind, SectionKind::Code | SectionKind::ReadOnlyData))
+        {
+            if !read_only(view, s.va) {
+                continue;
+            }
+            let start = s.va.next_multiple_of(8);
+            let bytes = view.bytes_from(start);
+            let len = bytes.len().min(s.end().saturating_sub(start) as usize);
+            for (i, &word) in bytes[..len].as_chunks::<8>().0.iter().enumerate() {
+                let slot = start + 8 * i as u64;
+                let target = u64::from_le_bytes(word);
+                if DELPHI_VMT_SELF_OFFSETS.iter().any(|&off| target == slot.saturating_add(off)) {
+                    found.push(target);
+                }
+            }
+        }
+        found
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    let valid: Vec<(u64, u64, ClassName)> = candidates
+        .into_par_iter()
+        .filter_map(|vmt| {
+            let (self_va, class) = delphi_vmt_name(view, vmt)?;
+            Some((vmt, self_va, class))
+        })
+        .collect();
+    if valid.is_empty() {
+        return;
+    }
+    // Bound each table's user-slot scan before the next VMT's `vmtSelfPtr` header.
+    let mut delphi_tables: Vec<(u64, Vtable)> = Vec::with_capacity(valid.len());
+    for (idx, &(vmt, self_va, class)) in valid.iter().enumerate() {
+        let next_hdr = valid.get(idx + 1).map_or(u64::MAX, |&(_, nv_self, _)| nv_self);
+        let first = out.entries.len() as u32;
+        let mut count = 0u64;
+        while count < DELPHI_MAX_USER_SLOTS {
+            let slot_va = vmt.saturating_add(8 * count);
+            if slot_va >= next_hdr || !is_code_pointer(view, slot_va) {
+                break;
+            }
+            let function = match view.word(slot_va) {
+                Some(Word::Slot(t) | Word::Raw(t)) => t,
+                _ => 0,
+            };
+            out.entries.push(VtableEntry { function });
+            count += 1;
+        }
+        delphi_tables.push((
+            self_va,
+            Vtable {
+                va: vmt,
+                first,
+                len: count as u32,
+                offset_to_top: 0,
+                typeinfo: vmt,
+                class,
+                evidence: Evidence::DELPHI,
+                primary: 0,
+            },
+        ));
+    }
+    // Drop non-metadata function-pointer runs that overlap any validated Delphi VMT
+    // (e.g. a VMT laid out in read-only data whose system slots scanned as a generic run).
+    out.tables.retain(|t| {
+        if t.evidence.intersects(Evidence::METADATA) {
+            return true;
+        }
+        let t_end = t.va.saturating_add(8 * u64::from(t.len));
+        let i = delphi_tables.partition_point(|(_, d)| d.va.saturating_add(8 * u64::from(d.len)) <= t.va);
+        let overlaps = |&(d_start, ref d): &(u64, Vtable)| {
+            let d_end = d.va.saturating_add(8 * u64::from(d.len));
+            t.va < d_end && d_start < t_end
+        };
+        !delphi_tables.get(i).is_some_and(overlaps)
+    });
+    let orig_len = out.tables.len();
+    let mut added = false;
+    for (_, table) in delphi_tables {
+        if out.tables[..orig_len].binary_search_by_key(&table.va, |t| t.va).is_ok() {
+            continue;
+        }
+        out.tables.push(table);
+        added = true;
+    }
+    if added {
+        out.tables.sort_unstable_by_key(|t| t.va);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use fd_image::Perm;
@@ -1063,5 +1225,89 @@ mod tests {
         assert!(tables.tables[0].evidence.is_empty());
         assert_eq!(tables.tables[0].class, ClassName::None);
         assert_eq!(tables.candidate_words(&view), [0x2000, 0x2008, 0x2010, 0x2018]);
+    }
+
+    #[test]
+    fn delphi_vmts_in_code_section_are_found() {
+        // Two 64-bit Delphi VMTs placed in an executable read-only `.text` section:
+        // `TObject` (0 user slots) at 0x30c8 and `TWidget` (2 user slots) at 0x31d0.
+        let base = 0x3000u64;
+        let mut bytes = vec![0u8; 0x300];
+        let put_u64 = |buf: &mut [u8], va: u64, val: u64| {
+            let off = (va - base) as usize;
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        let put_short = |buf: &mut [u8], va: u64, s: &[u8]| {
+            let off = (va - base) as usize;
+            buf[off] = s.len() as u8;
+            buf[off + 1..off + 1 + s.len()].copy_from_slice(s);
+        };
+        let mut slots = Vec::new();
+        let name1 = base + 0x280;
+        let name2 = base + 0x2a0;
+        put_short(&mut bytes, name1, b"TObject");
+        put_short(&mut bytes, name2, b"TWidget");
+
+        // VMT 1: TObject at 0x30c8 (vmtSelfPtr at 0x3000), 0 user slots.
+        let vmt1 = base + 0xc8;
+        put_u64(&mut bytes, vmt1 - 0xc8, vmt1);
+        slots.push((vmt1 - 0xc8, vmt1));
+        put_u64(&mut bytes, vmt1 - 0x88, name1);
+        slots.push((vmt1 - 0x88, name1));
+        put_u64(&mut bytes, vmt1 - 0x80, 8);
+        for k in 0..14u64 {
+            let at = vmt1 - 0x70 + 8 * k;
+            let fn_va = 0x1000 + 0x10 * (k % 8);
+            put_u64(&mut bytes, at, fn_va);
+            slots.push((at, fn_va));
+        }
+
+        // VMT 2: TWidget at 0x31d0 (vmtSelfPtr at 0x3108), 2 user slots.
+        let vmt2 = base + 0x1d0;
+        put_u64(&mut bytes, vmt2 - 0xc8, vmt2);
+        slots.push((vmt2 - 0xc8, vmt2));
+        put_u64(&mut bytes, vmt2 - 0x88, name2);
+        slots.push((vmt2 - 0x88, name2));
+        put_u64(&mut bytes, vmt2 - 0x80, 0x40);
+        put_u64(&mut bytes, vmt2 - 0x78, vmt1 - 0xc8);
+        slots.push((vmt2 - 0x78, vmt1 - 0xc8));
+        for k in 0..14u64 {
+            let at = vmt2 - 0x70 + 8 * k;
+            let fn_va = 0x1000 + 0x10 * (k % 8);
+            put_u64(&mut bytes, at, fn_va);
+            slots.push((at, fn_va));
+        }
+        for (k, fn_va) in [(0u64, 0x1080u64), (1, 0x1090)] {
+            put_u64(&mut bytes, vmt2 + 8 * k, fn_va);
+            slots.push((vmt2 + 8 * k, fn_va));
+        }
+
+        let mut v = View::new(0)
+            .with_section(".text", 0x1000, 0x1000, SectionKind::Code)
+            .with_section(".text2", base, bytes.len() as u64, SectionKind::Code)
+            .with_region(base, bytes.len() as u64, &bytes, Perm::R.union(Perm::X));
+        for i in 0..16 {
+            v = v.with_function(0x1000 + 0x10 * i);
+        }
+        for (slot, target) in slots {
+            v = v.with_slot(slot, target);
+        }
+        let tables = Vtables::find(&v);
+        assert_eq!(tables.tables.len(), 2);
+        assert_eq!(
+            (tables.tables[0].va, tables.tables[0].len, tables.tables[0].evidence),
+            (vmt1, 0, Evidence::DELPHI)
+        );
+        assert_eq!(class_name(&v, tables.tables[0].class), Some(&b"TObject"[..]));
+        assert_eq!(
+            (tables.tables[1].va, tables.tables[1].len, tables.tables[1].evidence),
+            (vmt2, 2, Evidence::DELPHI)
+        );
+        assert_eq!(class_name(&v, tables.tables[1].class), Some(&b"TWidget"[..]));
+        let fns: Vec<u64> = tables.entries_of(&tables.tables[1]).iter().map(|e| e.function).collect();
+        assert_eq!(fns, [0x1080, 0x1090]);
+        // Metadata off skips Delphi VMT discovery.
+        let none = Vtables::find_with(&v, FindOptions { metadata: false });
+        assert!(none.tables.is_empty());
     }
 }

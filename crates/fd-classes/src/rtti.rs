@@ -32,10 +32,12 @@ pub const MAX_BASES: u32 = 4096;
 pub const MAX_TYPES: usize = 1 << 20;
 
 /// Which ABI's metadata.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Abi {
+    #[default]
     Itanium,
     Msvc,
+    Delphi,
 }
 
 /// What a type record says about its bases.
@@ -556,6 +558,517 @@ pub fn read_msvc(view: &View<'_>, cols: &[u64]) -> Rtti {
     rtti
 }
 
+// ---- Delphi (64-bit VMT) -----------------------------------------------------------------------
+
+/// 64-bit Delphi VMT header distances (`vmt - vmtSelfPtr`): 0xc8 (Delphi 10.4+), 0xb0 (XE2–10.3).
+/// Every metadata entry and built-in `TObject` virtual slot sits at a fixed offset from `self_va`.
+const DELPHI_VMT_SELF_OFFSETS: [u64; 2] = [0xc8, 0xb0];
+const DELPHI_OFF_TYPE_INFO: u64 = 0x20;
+const DELPHI_OFF_FIELD_TABLE: u64 = 0x28;
+const DELPHI_OFF_METHOD_TABLE: u64 = 0x30;
+const DELPHI_OFF_DYNAMIC_TABLE: u64 = 0x38;
+const DELPHI_OFF_CLASS_NAME: u64 = 0x40;
+const DELPHI_OFF_INSTANCE_SIZE: u64 = 0x48;
+const DELPHI_OFF_PARENT: u64 = 0x50;
+const DELPHI_OFF_DESTROY: u64 = 0xa8;
+const DELPHI_MAX_ENTRIES: usize = 4096;
+
+/// Built-in non-destructor `TObject` virtual slots at fixed positive offsets from `vmtSelfPtr`.
+const DELPHI_SYSTEM_SLOTS: [(u64, &str); 10] = [
+    (0x58, "Equals"),
+    (0x60, "GetHashCode"),
+    (0x68, "ToString"),
+    (0x70, "SafeCallException"),
+    (0x78, "AfterConstruction"),
+    (0x80, "BeforeDestruction"),
+    (0x88, "Dispatch"),
+    (0x90, "DefaultHandler"),
+    (0x98, "NewInstance"),
+    (0xa0, "FreeInstance"),
+];
+
+/// Returns the `vmtSelfPtr` slot address (`vmt - 0xc8` or `vmt - 0xb0`) when it points back to `vmt`.
+fn delphi_self_va(view: &View<'_>, vmt: u64) -> Option<u64> {
+    DELPHI_VMT_SELF_OFFSETS.into_iter().find_map(|off| {
+        let s = vmt.checked_sub(off)?;
+        (pointer(view, s) == Some(vmt)).then_some(s)
+    })
+}
+
+/// Reads a Delphi ShortString class name from `vmtClassName`.
+pub fn delphi_class_name(view: &View<'_>, vmt: u64) -> Option<(u64, u32)> {
+    let self_va = delphi_self_va(view, vmt)?;
+    let name_va = pointer(view, self_va.checked_add(DELPHI_OFF_CLASS_NAME)?)?;
+    let bytes = view.bytes_from(name_va);
+    let len = usize::from(*bytes.first()?);
+    if len == 0 {
+        return None;
+    }
+    let text = bytes.get(1..1 + len)?;
+    if !(text[0].is_ascii_alphabetic() || text[0] == b'_') {
+        return None;
+    }
+    if !text.iter().all(|&b| matches!(b, b' '..=b'~') && !b.is_ascii_whitespace()) {
+        return None;
+    }
+    Some((name_va.checked_add(1)?, len as u32))
+}
+
+/// The parent class's VMT address (`vmtParent` points to the parent's `vmtSelfPtr` slot, which
+/// holds the parent VMT address); `None` for root classes (`TObject`) or broken pointers.
+pub fn delphi_parent(view: &View<'_>, vmt: u64) -> Option<u64> {
+    let self_va = delphi_self_va(view, vmt)?;
+    let parent_slot = pointer(view, self_va.checked_add(DELPHI_OFF_PARENT)?)?;
+    let parent_vmt = pointer(view, parent_slot)?;
+    (parent_vmt != vmt && delphi_class_name(view, parent_vmt).is_some()).then_some(parent_vmt)
+}
+
+/// Object instance size in bytes from `vmtInstanceSize`.
+pub fn delphi_instance_size(view: &View<'_>, vmt: u64) -> Option<u64> {
+    let self_va = delphi_self_va(view, vmt)?;
+    let sz = view.read_u64(self_va.checked_add(DELPHI_OFF_INSTANCE_SIZE)?)? as i64;
+    (8..=(1 << 24)).contains(&sz).then_some(sz as u64)
+}
+
+/// The `Destroy` destructor entry (`vmtSelfPtr + 0xa8`), when it is a valid function pointer.
+pub fn delphi_destroy(view: &View<'_>, vmt: u64) -> Option<u64> {
+    let self_va = delphi_self_va(view, vmt)?;
+    let f = pointer(view, self_va.checked_add(DELPHI_OFF_DESTROY)?)?;
+    view.is_function(f).then_some(f)
+}
+
+/// Built-in non-destructor `TObject` virtual methods (`Equals`, `ToString`, `BeforeDestruction`,
+/// ...) introduced or overridden by `vmt` (excluding slots inherited unchanged from its parent).
+pub fn delphi_system_methods(view: &View<'_>, vmt: u64) -> Vec<(u64, &'static str)> {
+    let Some(self_va) = delphi_self_va(view, vmt) else { return Vec::new() };
+    let parent_self = delphi_parent(view, vmt).and_then(|p| delphi_self_va(view, p));
+    let mut out = Vec::new();
+    for &(off, name) in &DELPHI_SYSTEM_SLOTS {
+        let Some(f) = self_va.checked_add(off).and_then(|va| pointer(view, va)) else { continue };
+        if !view.is_function(f) {
+            continue;
+        }
+        let inherited =
+            parent_self.and_then(|ps| ps.checked_add(off)).and_then(|va| pointer(view, va)) == Some(f);
+        if !inherited {
+            out.push((f, name));
+        }
+    }
+    out
+}
+
+fn read_u16(view: &View<'_>, va: u64) -> Option<u16> {
+    let mut bytes = [0u8; 2];
+    view.read(va, &mut bytes)?;
+    Some(u16::from_le_bytes(bytes))
+}
+
+/// Published methods from `vmtMethodTable` (`vmtSelfPtr + 0x30`): `(code_va, method_name)` pairs.
+/// Each table begins with `u16 count`, followed by `count` variable-length records:
+/// `[u16 rec_len][u64 code_va][u8 name_len][ascii name...]`.
+pub fn delphi_published_methods(view: &View<'_>, vmt: u64) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let Some(mt_va) = delphi_self_va(view, vmt)
+        .and_then(|s| s.checked_add(DELPHI_OFF_METHOD_TABLE))
+        .and_then(|va| pointer(view, va))
+    else {
+        return out;
+    };
+    if mt_va == vmt {
+        return out;
+    }
+    let Some(count) = read_u16(view, mt_va).map(usize::from) else {
+        return out;
+    };
+    if count == 0 || count > DELPHI_MAX_ENTRIES {
+        return out;
+    }
+    let mut cursor = match mt_va.checked_add(2) {
+        Some(c) => c,
+        None => return out,
+    };
+    for _ in 0..count {
+        let Some(rec_len) = read_u16(view, cursor).map(u64::from) else { break };
+        if rec_len < 11 {
+            break;
+        }
+        let Some(code_va) = cursor.checked_add(2).and_then(|va| pointer(view, va)) else { break };
+        let Some(name_len_va) = cursor.checked_add(10) else { break };
+        let Some(name_len) = view.bytes_from(name_len_va).first().copied().map(usize::from) else {
+            break;
+        };
+        if name_len > 0
+            && 11 + name_len as u64 <= rec_len
+            && let Some(raw) = name_len_va.checked_add(1).and_then(|va| view.bytes_from(va).get(..name_len))
+            && (raw[0].is_ascii_alphabetic() || raw[0] == b'_')
+            && raw.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+            && let Ok(name) = std::str::from_utf8(raw)
+        {
+            out.push((code_va, name.to_string()));
+        }
+        cursor = match cursor.checked_add(rec_len) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    out
+}
+
+/// Published object-reference fields from `vmtFieldTable` (`vmtSelfPtr + 0x28`):
+/// `(field_offset, field_name, target_class_vmt)`.
+/// Format: `[u16 count][u64 class_tab_va]`, followed by `count` records
+/// `[u32 offset][u16 class_idx][u8 name_len][ascii name...]`.
+pub fn delphi_published_fields(view: &View<'_>, vmt: u64) -> Vec<(u32, String, Option<u64>)> {
+    let mut out = Vec::new();
+    let Some(self_va) = delphi_self_va(view, vmt) else { return out };
+    let Some(ft_va) = self_va.checked_add(DELPHI_OFF_FIELD_TABLE).and_then(|va| pointer(view, va)) else {
+        return out;
+    };
+    if ft_va == vmt {
+        return out;
+    }
+    let Some(count) = read_u16(view, ft_va).map(usize::from) else { return out };
+    if count == 0 || count > DELPHI_MAX_ENTRIES {
+        return out;
+    }
+    let inst_size = delphi_instance_size(view, vmt);
+    let ctab_va = ft_va.checked_add(2).and_then(|va| pointer(view, va));
+    let ctab_count = ctab_va.and_then(|va| read_u16(view, va)).unwrap_or(0);
+    let mut cursor = match ft_va.checked_add(10) {
+        Some(c) => c,
+        None => return out,
+    };
+    for _ in 0..count {
+        let Some(offset) = view.read_u32(cursor) else { break };
+        let Some(class_idx) = cursor.checked_add(4).and_then(|va| read_u16(view, va)) else { break };
+        let Some(name_len_va) = cursor.checked_add(6) else { break };
+        let Some(name_len) = view.bytes_from(name_len_va).first().copied().map(usize::from) else { break };
+        if name_len > 0
+            && offset >= 8
+            && inst_size.is_none_or(|sz| u64::from(offset) + 8 <= sz)
+            && let Some(raw) = name_len_va.checked_add(1).and_then(|va| view.bytes_from(va).get(..name_len))
+            && (raw[0].is_ascii_alphabetic() || raw[0] == b'_')
+            && raw.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+            && let Ok(name) = std::str::from_utf8(raw)
+        {
+            let target_vmt = ctab_va
+                .filter(|_| class_idx < ctab_count)
+                .and_then(|ct| ct.checked_add(2 + 8 * u64::from(class_idx)))
+                .and_then(|entry| pointer(view, entry))
+                .and_then(|slot| pointer(view, slot))
+                .filter(|&tv| delphi_class_name(view, tv).is_some());
+            out.push((offset, name.to_string(), target_vmt));
+        }
+        cursor = match cursor.checked_add(7 + name_len as u64) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    out
+}
+
+/// One published property decoded from Delphi `vmtTypeInfo` (`PTypeInfo` / `TPropInfo`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelphiProperty {
+    pub name: String,
+    pub getter: Option<u64>,
+    pub setter: Option<u64>,
+    pub field_offset: Option<u32>,
+    pub field_bits: u16,
+    pub field_class_vmt: Option<u64>,
+}
+
+/// Decodes a `PPTypeInfo` pointer (`TPropInfo::PropType`) into `(scalar_bits, target_class_vmt)`.
+fn delphi_prop_type(view: &View<'_>, ppti: u64) -> (u16, Option<u64>) {
+    let Some(pti) = pointer(view, ppti) else { return (0, None) };
+    let bytes = view.bytes_from(pti);
+    let Some(&kind) = bytes.first() else { return (0, None) };
+    let Some(&nlen) = bytes.get(1) else { return (0, None) };
+    let td = match pti.checked_add(2 + u64::from(nlen)) {
+        Some(va) => va,
+        None => return (0, None),
+    };
+    match kind {
+        // tkInteger (1), tkEnumeration (3): OrdType byte (0/1=8b, 2/3=16b, 4/5=32b).
+        1 | 3 => match view.bytes_from(td).first().copied() {
+            Some(0 | 1) => (8, None),
+            Some(2 | 3) => (16, None),
+            Some(4 | 5) => (32, None),
+            _ => (0, None),
+        },
+        // tkChar (2)
+        2 => (8, None),
+        // tkWChar (9)
+        9 => (16, None),
+        // tkFloat (4): FloatType byte (0=Single 32b, 1=Double 64b).
+        4 => match view.bytes_from(td).first().copied() {
+            Some(0) => (32, None),
+            Some(1) => (64, None),
+            _ => (0, None),
+        },
+        // tkClass (7): first word of TTypeData is the target class VMT.
+        7 => {
+            let class_vmt = pointer(view, td).filter(|&v| delphi_class_name(view, v).is_some());
+            (64, class_vmt)
+        }
+        // tkLString (10), tkWString (11), tkInt64 (16), tkUString (18), tkClassRef (19).
+        10 | 11 | 16 | 18 | 19 => (64, None),
+        _ => (0, None),
+    }
+}
+
+/// Decodes a `TPropInfo` `GetProc`/`SetProc` slot into `(method_va, direct_field_offset)`.
+fn delphi_prop_accessor(
+    view: &View<'_>,
+    vmt: u64,
+    raw_va: u64,
+    inst_size: Option<u64>,
+) -> (Option<u64>, Option<u32>) {
+    let Some(raw) = view.read_u64(raw_va) else { return (None, None) };
+    if raw == 0 {
+        return (None, None);
+    }
+    match (raw >> 56) as u8 {
+        0xff => {
+            let off = (raw & 0x00ff_ffff) as u32;
+            let ok = off >= 8 && inst_size.is_none_or(|sz| u64::from(off) < sz);
+            (None, ok.then_some(off))
+        }
+        0xfe => {
+            let vmt_off = raw & 0x00ff_ffff;
+            let fn_va = (vmt_off.is_multiple_of(8))
+                .then(|| vmt.checked_add(vmt_off).and_then(|va| pointer(view, va)))
+                .flatten()
+                .filter(|&f| view.is_function(f));
+            (fn_va, None)
+        }
+        _ => {
+            let fn_va = pointer(view, raw_va).filter(|&f| view.is_function(f));
+            (fn_va, None)
+        }
+    }
+}
+
+/// Published properties from `vmtTypeInfo` (`vmtSelfPtr + 0x20`), yielding direct/virtual getter
+/// and setter functions and direct backing field offsets + scalar widths / target class VMTs.
+pub fn delphi_typeinfo_properties(view: &View<'_>, vmt: u64) -> Vec<DelphiProperty> {
+    let mut out = Vec::new();
+    let Some(self_va) = delphi_self_va(view, vmt) else { return out };
+    let Some(ti_va) = self_va.checked_add(DELPHI_OFF_TYPE_INFO).and_then(|va| pointer(view, va)) else {
+        return out;
+    };
+    if ti_va == vmt {
+        return out;
+    }
+    let bytes = view.bytes_from(ti_va);
+    // tkClass == 7.
+    if bytes.first() != Some(&7) {
+        return out;
+    }
+    let Some(&nlen) = bytes.get(1) else { return out };
+    let Some(td) = ti_va.checked_add(2 + u64::from(nlen)) else { return out };
+    if pointer(view, td) != Some(vmt) {
+        return out;
+    }
+    let Some(unit_va) = td.checked_add(18) else { return out };
+    let Some(&ulen) = view.bytes_from(unit_va).first() else { return out };
+    let Some(pd) = unit_va.checked_add(1 + u64::from(ulen)) else { return out };
+    let Some(count) = read_u16(view, pd).map(usize::from) else { return out };
+    if count == 0 || count > DELPHI_MAX_ENTRIES {
+        return out;
+    }
+    let inst_size = delphi_instance_size(view, vmt);
+    let mut cursor = match pd.checked_add(2) {
+        Some(c) => c,
+        None => return out,
+    };
+    for _ in 0..count {
+        let Some(name_len_va) = cursor.checked_add(42) else { break };
+        let Some(name_len) = view.bytes_from(name_len_va).first().copied().map(usize::from) else {
+            break;
+        };
+        if name_len > 0
+            && let Some(raw) = name_len_va.checked_add(1).and_then(|va| view.bytes_from(va).get(..name_len))
+            && (raw[0].is_ascii_alphabetic() || raw[0] == b'_')
+            && raw.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+            && let Ok(name) = std::str::from_utf8(raw)
+        {
+            let (field_bits, field_class_vmt) =
+                pointer(view, cursor).map_or((0, None), |ppti| delphi_prop_type(view, ppti));
+            let (getter, get_field) = cursor
+                .checked_add(8)
+                .map_or((None, None), |va| delphi_prop_accessor(view, vmt, va, inst_size));
+            let (setter, set_field) = cursor
+                .checked_add(16)
+                .map_or((None, None), |va| delphi_prop_accessor(view, vmt, va, inst_size));
+            let field_offset = get_field.or(set_field).filter(|&off| {
+                field_bits != 0 && inst_size.is_none_or(|sz| u64::from(off) + u64::from(field_bits / 8) <= sz)
+            });
+            out.push(DelphiProperty {
+                name: name.to_string(),
+                getter,
+                setter,
+                field_offset,
+                field_bits,
+                field_class_vmt,
+            });
+        }
+        cursor = match name_len_va.checked_add(1 + name_len as u64) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    out
+}
+
+/// Human-readable method name for a Delphi `vmtDynamicTable` message / dynamic method ID.
+fn delphi_dynamic_name(id: u16) -> String {
+    let known = match id {
+        0x0001 => Some("WM_Create"),
+        0x0002 => Some("WM_Destroy"),
+        0x0003 => Some("WM_Move"),
+        0x0005 => Some("WM_Size"),
+        0x0006 => Some("WM_Activate"),
+        0x0007 => Some("WM_SetFocus"),
+        0x0008 => Some("WM_KillFocus"),
+        0x000a => Some("WM_Enable"),
+        0x000b => Some("WM_SetRedraw"),
+        0x000c => Some("WM_SetText"),
+        0x000d => Some("WM_GetText"),
+        0x000e => Some("WM_GetTextLength"),
+        0x000f => Some("WM_Paint"),
+        0x0010 => Some("WM_Close"),
+        0x0014 => Some("WM_EraseBkgnd"),
+        0x0018 => Some("WM_ShowWindow"),
+        0x0020 => Some("WM_SetCursor"),
+        0x0021 => Some("WM_MouseActivate"),
+        0x0024 => Some("WM_GetMinMaxInfo"),
+        0x0030 => Some("WM_SetFont"),
+        0x0031 => Some("WM_GetFont"),
+        0x0046 => Some("WM_WindowPosChanging"),
+        0x0047 => Some("WM_WindowPosChanged"),
+        0x004e => Some("WM_Notify"),
+        0x007b => Some("WM_ContextMenu"),
+        0x0081 => Some("WM_NCCreate"),
+        0x0082 => Some("WM_NCDestroy"),
+        0x0083 => Some("WM_NCCalcSize"),
+        0x0084 => Some("WM_NCHitTest"),
+        0x0085 => Some("WM_NCPaint"),
+        0x0086 => Some("WM_NCActivate"),
+        0x0087 => Some("WM_GetDlgCode"),
+        0x0100 => Some("WM_KeyDown"),
+        0x0101 => Some("WM_KeyUp"),
+        0x0102 => Some("WM_Char"),
+        0x0104 => Some("WM_SysKeyDown"),
+        0x0105 => Some("WM_SysKeyUp"),
+        0x0106 => Some("WM_SysChar"),
+        0x0111 => Some("WM_Command"),
+        0x0112 => Some("WM_SysCommand"),
+        0x0113 => Some("WM_Timer"),
+        0x0114 => Some("WM_HScroll"),
+        0x0115 => Some("WM_VScroll"),
+        0x0117 => Some("WM_InitMenuPopup"),
+        0x0200 => Some("WM_MouseMove"),
+        0x0201 => Some("WM_LButtonDown"),
+        0x0202 => Some("WM_LButtonUp"),
+        0x0203 => Some("WM_LButtonDblClk"),
+        0x0204 => Some("WM_RButtonDown"),
+        0x0205 => Some("WM_RButtonUp"),
+        0x0206 => Some("WM_RButtonDblClk"),
+        0x0207 => Some("WM_MButtonDown"),
+        0x0208 => Some("WM_MButtonUp"),
+        0x020a => Some("WM_MouseWheel"),
+        0x0215 => Some("WM_CaptureChanged"),
+        0x0233 => Some("WM_DropFiles"),
+        0x0300 => Some("WM_Cut"),
+        0x0301 => Some("WM_Copy"),
+        0x0302 => Some("WM_Paste"),
+        0x0303 => Some("WM_Clear"),
+        0x0304 => Some("WM_Undo"),
+        _ => None,
+    };
+    if let Some(name) = known {
+        return name.to_string();
+    }
+    if (0xb000..0xbc00).contains(&id) {
+        format!("CM_{id:04x}")
+    } else if (0xbc00..0xc000).contains(&id) {
+        format!("CN_{id:04x}")
+    } else if id < 0x8000 {
+        format!("WM_{id:04x}")
+    } else {
+        format!("Dynamic_{id:04x}")
+    }
+}
+
+/// Dynamic methods and Windows/VCL message handlers from `vmtDynamicTable` (`vmtSelfPtr + 0x38`):
+/// `[u16 count][u16 ids[count]][u64 code_vas[count]]`.
+pub fn delphi_dynamic_methods(view: &View<'_>, vmt: u64) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let Some(self_va) = delphi_self_va(view, vmt) else { return out };
+    let Some(dt_va) = self_va.checked_add(DELPHI_OFF_DYNAMIC_TABLE).and_then(|va| pointer(view, va)) else {
+        return out;
+    };
+    if dt_va == vmt {
+        return out;
+    }
+    let Some(count) = read_u16(view, dt_va).map(usize::from) else { return out };
+    if count == 0 || count > DELPHI_MAX_ENTRIES {
+        return out;
+    }
+    let Some(ids_base) = dt_va.checked_add(2) else { return out };
+    let Some(fns_base) = ids_base.checked_add(2 * count as u64) else { return out };
+    for k in 0..count as u64 {
+        let Some(id) = ids_base.checked_add(2 * k).and_then(|va| read_u16(view, va)) else { break };
+        let Some(code_va) = fns_base.checked_add(8 * k).and_then(|va| pointer(view, va)) else { break };
+        if view.is_function(code_va) {
+            out.push((code_va, delphi_dynamic_name(id)));
+        }
+    }
+    out
+}
+
+/// Reads the 64-bit Delphi VMT hierarchy for `vmts` and every parent VMT they reach.
+pub fn read_delphi(view: &View<'_>, vmts: &[u64]) -> Rtti {
+    let mut rtti = Rtti::default();
+    let mut work: Vec<u64> = vmts.to_vec();
+    work.sort_unstable();
+    work.dedup();
+    let mut seen: FxHashMap<u64, ()> = FxHashMap::default();
+    while let Some(vmt) = work.pop() {
+        if seen.contains_key(&vmt) || rtti.types.len() >= MAX_TYPES {
+            continue;
+        }
+        let Some((name_va, name_len)) = delphi_class_name(view, vmt) else {
+            rtti.rejected += 1;
+            continue;
+        };
+        seen.insert(vmt, ());
+        let first = rtti.bases.len() as u32;
+        let layout = match delphi_parent(view, vmt) {
+            Some(parent) => {
+                rtti.bases.push(BaseRec { ty: parent, offset: Some(0), is_virtual: false, public: true });
+                if !seen.contains_key(&parent) {
+                    work.push(parent);
+                }
+                Layout::Bases
+            }
+            None => Layout::NoBase,
+        };
+        rtti.types.push(TypeRec {
+            va: vmt,
+            name_va,
+            name_len,
+            layout,
+            first_base: first,
+            num_bases: rtti.bases.len() as u32 - first,
+            flags: 0,
+        });
+    }
+    rtti.finish();
+    rtti
+}
+
 #[cfg(test)]
 mod tests {
     use fd_image::{Perm, SectionKind};
@@ -671,5 +1184,328 @@ mod tests {
             assert!(r.types.len() <= 2, "{r:?}");
             assert_eq!(r.get(0x2100).map(|t| t.layout), Some(Layout::Unknown), "{n} {bcds:?}");
         }
+    }
+
+    #[test]
+    fn delphi_rtti_reads_hierarchy_sizes_destroy_and_published_methods() {
+        let base = 0x2000u64;
+        let mut bytes = vec![0u8; 0x600];
+        let put_u64 = |buf: &mut [u8], va: u64, val: u64| {
+            let off = (va - base) as usize;
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        let put_u32 = |buf: &mut [u8], va: u64, val: u32| {
+            let off = (va - base) as usize;
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        let put_u16 = |buf: &mut [u8], va: u64, val: u16| {
+            let off = (va - base) as usize;
+            buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        };
+        let put_short = |buf: &mut [u8], va: u64, s: &[u8]| {
+            let off = (va - base) as usize;
+            buf[off] = s.len() as u8;
+            buf[off + 1..off + 1 + s.len()].copy_from_slice(s);
+        };
+        let mut slots = Vec::new();
+
+        let name_obj = base + 0x300;
+        let name_form = base + 0x320;
+        let name_legacy = base + 0x3a0;
+        put_short(&mut bytes, name_obj, b"TObject");
+        put_short(&mut bytes, name_form, b"TMainForm");
+        put_short(&mut bytes, name_legacy, b"TLegacy");
+
+        // Published method table for TMainForm at 0x2340: 2 entries (`FormCreate`, `ButtonClick`).
+        let mt = base + 0x340;
+        put_u16(&mut bytes, mt, 2);
+        let rec1 = mt + 2;
+        let rec1_len = 11 + b"FormCreate".len() as u16;
+        put_u16(&mut bytes, rec1, rec1_len);
+        put_u64(&mut bytes, rec1 + 2, 0x1040);
+        slots.push((rec1 + 2, 0x1040));
+        put_short(&mut bytes, rec1 + 10, b"FormCreate");
+
+        let rec2 = rec1 + u64::from(rec1_len);
+        let rec2_len = 11 + b"ButtonClick".len() as u16;
+        put_u16(&mut bytes, rec2, rec2_len);
+        put_u64(&mut bytes, rec2 + 2, 0x1050);
+        slots.push((rec2 + 2, 0x1050));
+        put_short(&mut bytes, rec2 + 10, b"ButtonClick");
+
+        // TObject VMT at 0x20c8 (Delphi 10.4+ `-0xc8` layout).
+        let vmt_obj = base + 0xc8;
+        put_u64(&mut bytes, vmt_obj - 0xc8, vmt_obj);
+        slots.push((vmt_obj - 0xc8, vmt_obj));
+        put_u64(&mut bytes, vmt_obj - 0x98, vmt_obj);
+        slots.push((vmt_obj - 0x98, vmt_obj));
+        put_u64(&mut bytes, vmt_obj - 0x88, name_obj);
+        slots.push((vmt_obj - 0x88, name_obj));
+        put_u64(&mut bytes, vmt_obj - 0x80, 8);
+        put_u64(&mut bytes, vmt_obj - 0x70, 0x1060);
+        slots.push((vmt_obj - 0x70, 0x1060));
+        put_u64(&mut bytes, vmt_obj - 0x60, 0x1070);
+        slots.push((vmt_obj - 0x60, 0x1070));
+        put_u64(&mut bytes, vmt_obj - 0x20, 0x1010);
+        slots.push((vmt_obj - 0x20, 0x1010));
+
+        // Published field table for TMainForm at 0x23c0: 1 field (`OwnerObj` at +0x40 -> TObject).
+        let ctab = base + 0x3e0;
+        put_u16(&mut bytes, ctab, 1);
+        put_u64(&mut bytes, ctab + 2, vmt_obj - 0xc8);
+        slots.push((ctab + 2, vmt_obj - 0xc8));
+        let ft = base + 0x3c0;
+        put_u16(&mut bytes, ft, 1);
+        put_u64(&mut bytes, ft + 2, ctab);
+        slots.push((ft + 2, ctab));
+        put_u32(&mut bytes, ft + 10, 0x40);
+        put_u16(&mut bytes, ft + 14, 0);
+        put_short(&mut bytes, ft + 16, b"OwnerObj");
+
+        // TMainForm VMT at 0x21d0, parent = TObject, inherits Equals, overrides ToString & Destroy.
+        let vmt_form = base + 0x1d0;
+        put_u64(&mut bytes, vmt_form - 0xc8, vmt_form);
+        slots.push((vmt_form - 0xc8, vmt_form));
+        put_u64(&mut bytes, vmt_form - 0xa0, ft);
+        slots.push((vmt_form - 0xa0, ft));
+        put_u64(&mut bytes, vmt_form - 0x98, mt);
+        slots.push((vmt_form - 0x98, mt));
+        put_u64(&mut bytes, vmt_form - 0x88, name_form);
+        slots.push((vmt_form - 0x88, name_form));
+        put_u64(&mut bytes, vmt_form - 0x80, 0x180);
+        put_u64(&mut bytes, vmt_form - 0x78, vmt_obj - 0xc8);
+        slots.push((vmt_form - 0x78, vmt_obj - 0xc8));
+        put_u64(&mut bytes, vmt_form - 0x70, 0x1060);
+        slots.push((vmt_form - 0x70, 0x1060));
+        put_u64(&mut bytes, vmt_form - 0x60, 0x1080);
+        slots.push((vmt_form - 0x60, 0x1080));
+        put_u64(&mut bytes, vmt_form - 0x20, 0x1020);
+        slots.push((vmt_form - 0x20, 0x1020));
+
+        // TLegacy VMT at 0x2500 (Delphi XE2–10.3 `-0xb0` layout: self at 0x2450, Destroy at -0x08).
+        let vmt_legacy = base + 0x500;
+        let legacy_self = vmt_legacy - 0xb0;
+        put_u64(&mut bytes, legacy_self, vmt_legacy);
+        slots.push((legacy_self, vmt_legacy));
+        put_u64(&mut bytes, legacy_self + 0x40, name_legacy);
+        slots.push((legacy_self + 0x40, name_legacy));
+        put_u64(&mut bytes, legacy_self + 0x48, 0x20);
+        put_u64(&mut bytes, legacy_self + 0xa8, 0x1090);
+        slots.push((legacy_self + 0xa8, 0x1090));
+
+        let mut v = View::new(0)
+            .with_section(".text", 0x1000, 0x1000, SectionKind::Code)
+            .with_section(".text2", base, bytes.len() as u64, SectionKind::Code)
+            .with_region(base, bytes.len() as u64, &bytes, Perm::R.union(Perm::X))
+            .with_function(0x1010)
+            .with_function(0x1020)
+            .with_function(0x1040)
+            .with_function(0x1050)
+            .with_function(0x1060)
+            .with_function(0x1070)
+            .with_function(0x1080)
+            .with_function(0x1090);
+        for (s, t) in slots {
+            v = v.with_slot(s, t);
+        }
+
+        let r = read_delphi(&v, &[vmt_form, vmt_legacy]);
+        assert_eq!(r.rejected, 0);
+        assert_eq!(r.types.len(), 3);
+        let form = r.get(vmt_form).expect("TMainForm");
+        assert_eq!(r.name(&v, form), b"TMainForm");
+        assert_eq!(form.layout, Layout::Bases);
+        assert_eq!(
+            r.bases_of(form).iter().map(|b| (b.ty, b.offset)).collect::<Vec<_>>(),
+            [(vmt_obj, Some(0))]
+        );
+        let obj = r.get(vmt_obj).expect("TObject");
+        assert_eq!(r.name(&v, obj), b"TObject");
+        assert_eq!(obj.layout, Layout::NoBase);
+        assert_eq!(delphi_instance_size(&v, vmt_obj), Some(8));
+        assert_eq!(delphi_instance_size(&v, vmt_form), Some(0x180));
+        assert_eq!(delphi_instance_size(&v, vmt_legacy), Some(0x20));
+        assert_eq!(delphi_destroy(&v, vmt_obj), Some(0x1010));
+        assert_eq!(delphi_destroy(&v, vmt_form), Some(0x1020));
+        assert_eq!(delphi_destroy(&v, vmt_legacy), Some(0x1090));
+        assert_eq!(delphi_system_methods(&v, vmt_obj), vec![(0x1060, "Equals"), (0x1070, "ToString")]);
+        assert_eq!(delphi_system_methods(&v, vmt_form), vec![(0x1080, "ToString")]);
+        assert_eq!(
+            delphi_published_methods(&v, vmt_form),
+            vec![(0x1040, "FormCreate".to_string()), (0x1050, "ButtonClick".to_string())]
+        );
+        assert!(delphi_published_methods(&v, vmt_obj).is_empty());
+        assert_eq!(
+            delphi_published_fields(&v, vmt_form),
+            vec![(0x40, "OwnerObj".to_string(), Some(vmt_obj))]
+        );
+        assert!(delphi_published_fields(&v, vmt_obj).is_empty());
+    }
+
+    #[test]
+    fn delphi_typeinfo_properties_and_dynamic_methods() {
+        let base = 0x2000u64;
+        let mut bytes = vec![0u8; 0x800];
+        let put_u64 = |buf: &mut [u8], va: u64, val: u64| {
+            let off = (va - base) as usize;
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        let put_u16 = |buf: &mut [u8], va: u64, val: u16| {
+            let off = (va - base) as usize;
+            buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        };
+        let put_short = |buf: &mut [u8], va: u64, s: &[u8]| {
+            let off = (va - base) as usize;
+            buf[off] = s.len() as u8;
+            buf[off + 1..off + 1 + s.len()].copy_from_slice(s);
+        };
+        let mut slots = Vec::new();
+
+        let name_obj = base + 0x300;
+        let name_panel = base + 0x320;
+        put_short(&mut bytes, name_obj, b"TObject");
+        put_short(&mut bytes, name_panel, b"TPanel");
+
+        // TObject VMT at 0x20c8.
+        let vmt_obj = base + 0xc8;
+        put_u64(&mut bytes, vmt_obj - 0xc8, vmt_obj);
+        slots.push((vmt_obj - 0xc8, vmt_obj));
+        put_u64(&mut bytes, vmt_obj - 0x88, name_obj);
+        slots.push((vmt_obj - 0x88, name_obj));
+        put_u64(&mut bytes, vmt_obj - 0x80, 8);
+
+        // TypeInfo records for property types: tkUString (18), tkInt64 (16), tkClass (7 -> TObject).
+        let ti_ustr = base + 0x340;
+        bytes[(ti_ustr - base) as usize] = 18;
+        put_short(&mut bytes, ti_ustr + 1, b"string");
+        let ppti_ustr = base + 0x360;
+        put_u64(&mut bytes, ppti_ustr, ti_ustr);
+        slots.push((ppti_ustr, ti_ustr));
+
+        let ti_i64 = base + 0x368;
+        bytes[(ti_i64 - base) as usize] = 16;
+        put_short(&mut bytes, ti_i64 + 1, b"Int64");
+        let ppti_i64 = base + 0x378;
+        put_u64(&mut bytes, ppti_i64, ti_i64);
+        slots.push((ppti_i64, ti_i64));
+
+        let ti_obj = base + 0x380;
+        bytes[(ti_obj - base) as usize] = 7;
+        put_short(&mut bytes, ti_obj + 1, b"TObject");
+        put_u64(&mut bytes, ti_obj + 9, vmt_obj);
+        slots.push((ti_obj + 9, vmt_obj));
+        let ppti_obj = base + 0x3a0;
+        put_u64(&mut bytes, ppti_obj, ti_obj);
+        slots.push((ppti_obj, ti_obj));
+
+        // TPanel VMT at 0x21d0 with a virtual method at vmt + 0x10 (slot 2 -> 0x10c0).
+        let vmt_panel = base + 0x1d0;
+        let ti_panel = base + 0x400;
+        let dt_panel = base + 0x600;
+        put_u64(&mut bytes, vmt_panel - 0xc8, vmt_panel);
+        slots.push((vmt_panel - 0xc8, vmt_panel));
+        put_u64(&mut bytes, vmt_panel - 0xa8, ti_panel);
+        slots.push((vmt_panel - 0xa8, ti_panel));
+        put_u64(&mut bytes, vmt_panel - 0x90, dt_panel);
+        slots.push((vmt_panel - 0x90, dt_panel));
+        put_u64(&mut bytes, vmt_panel - 0x88, name_panel);
+        slots.push((vmt_panel - 0x88, name_panel));
+        put_u64(&mut bytes, vmt_panel - 0x80, 0x80);
+        put_u64(&mut bytes, vmt_panel - 0x78, vmt_obj - 0xc8);
+        slots.push((vmt_panel - 0x78, vmt_obj - 0xc8));
+        put_u64(&mut bytes, vmt_panel + 0x10, 0x10c0);
+        slots.push((vmt_panel + 0x10, 0x10c0));
+
+        // TPanel TypeInfo at 0x2400 with 3 published properties.
+        bytes[(ti_panel - base) as usize] = 7;
+        put_short(&mut bytes, ti_panel + 1, b"TPanel");
+        let td = ti_panel + 2 + b"TPanel".len() as u64;
+        put_u64(&mut bytes, td, vmt_panel);
+        slots.push((td, vmt_panel));
+        put_u16(&mut bytes, td + 16, 3);
+        let unit_va = td + 18;
+        put_short(&mut bytes, unit_va, b"Controls");
+        let pd = unit_va + 1 + b"Controls".len() as u64;
+        put_u16(&mut bytes, pd, 3);
+
+        let mut cur = pd + 2;
+        // 1. Caption: direct getter 0x10a0, direct setter 0x10b0.
+        put_u64(&mut bytes, cur, ppti_ustr);
+        slots.push((cur, ppti_ustr));
+        put_u64(&mut bytes, cur + 8, 0x10a0);
+        slots.push((cur + 8, 0x10a0));
+        put_u64(&mut bytes, cur + 16, 0x10b0);
+        slots.push((cur + 16, 0x10b0));
+        put_short(&mut bytes, cur + 42, b"Caption");
+        cur += 43 + b"Caption".len() as u64;
+
+        // 2. Tag: direct backing field +0x18, virtual setter at vmt + 0x10 (0x10c0).
+        put_u64(&mut bytes, cur, ppti_i64);
+        slots.push((cur, ppti_i64));
+        put_u64(&mut bytes, cur + 8, 0xff00_0000_0000_0018);
+        put_u64(&mut bytes, cur + 16, 0xfe00_0000_0000_0010);
+        put_short(&mut bytes, cur + 42, b"Tag");
+        cur += 43 + b"Tag".len() as u64;
+
+        // 3. Owner: direct backing field +0x20 typed as TObject*.
+        put_u64(&mut bytes, cur, ppti_obj);
+        slots.push((cur, ppti_obj));
+        put_u64(&mut bytes, cur + 8, 0xff00_0000_0000_0020);
+        put_u64(&mut bytes, cur + 16, 0xff00_0000_0000_0020);
+        put_short(&mut bytes, cur + 42, b"Owner");
+
+        // Dynamic table at 0x2600: WM_Paint (0x000f), CM_b012 (0xb012), Dynamic_ffff (0xffff).
+        put_u16(&mut bytes, dt_panel, 3);
+        put_u16(&mut bytes, dt_panel + 2, 0x000f);
+        put_u16(&mut bytes, dt_panel + 4, 0xb012);
+        put_u16(&mut bytes, dt_panel + 6, 0xffff);
+        put_u64(&mut bytes, dt_panel + 8, 0x10d0);
+        slots.push((dt_panel + 8, 0x10d0));
+        put_u64(&mut bytes, dt_panel + 16, 0x10e0);
+        slots.push((dt_panel + 16, 0x10e0));
+        put_u64(&mut bytes, dt_panel + 24, 0x10f0);
+        slots.push((dt_panel + 24, 0x10f0));
+
+        let mut v = View::new(0)
+            .with_section(".text", 0x1000, 0x1000, SectionKind::Code)
+            .with_section(".text2", base, bytes.len() as u64, SectionKind::Code)
+            .with_region(base, bytes.len() as u64, &bytes, Perm::R.union(Perm::X))
+            .with_function(0x10a0)
+            .with_function(0x10b0)
+            .with_function(0x10c0)
+            .with_function(0x10d0)
+            .with_function(0x10e0)
+            .with_function(0x10f0);
+        for (s, t) in slots {
+            v = v.with_slot(s, t);
+        }
+
+        let props = delphi_typeinfo_properties(&v, vmt_panel);
+        assert_eq!(props.len(), 3);
+        assert_eq!(props[0].name, "Caption");
+        assert_eq!(props[0].getter, Some(0x10a0));
+        assert_eq!(props[0].setter, Some(0x10b0));
+        assert_eq!(props[0].field_offset, None);
+
+        assert_eq!(props[1].name, "Tag");
+        assert_eq!(props[1].getter, None);
+        assert_eq!(props[1].setter, Some(0x10c0));
+        assert_eq!(props[1].field_offset, Some(0x18));
+        assert_eq!(props[1].field_bits, 64);
+        assert_eq!(props[1].field_class_vmt, None);
+
+        assert_eq!(props[2].name, "Owner");
+        assert_eq!(props[2].field_offset, Some(0x20));
+        assert_eq!(props[2].field_bits, 64);
+        assert_eq!(props[2].field_class_vmt, Some(vmt_obj));
+
+        assert_eq!(
+            delphi_dynamic_methods(&v, vmt_panel),
+            vec![
+                (0x10d0, "WM_Paint".to_string()),
+                (0x10e0, "CM_b012".to_string()),
+                (0x10f0, "Dynamic_ffff".to_string()),
+            ]
+        );
     }
 }

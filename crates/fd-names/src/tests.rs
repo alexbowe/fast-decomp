@@ -468,3 +468,24 @@ fn long_output_is_cut_and_marked() {
         n.full.starts_with("f(std::pair<int, int>, std::pair<std::pair<int, int>, std::pair<int, int> >")
     );
 }
+
+#[test]
+fn delphi_class_names_are_sanitized() {
+    let mut d = Demangler::new();
+    let simple = d.delphi_class(b"TWidget").expect("simple");
+    assert_eq!((simple.full, simple.short, simple.ident), ("TWidget", "TWidget", "TWidget"));
+
+    let generic = d
+        .delphi_class(b"TDictionary<System.Classes.TComponent,Vcl.Themes.TStyleHook>.TPairEnumerator")
+        .expect("generic");
+    assert_eq!(generic.full, "TDictionary<System.Classes.TComponent,Vcl.Themes.TStyleHook>.TPairEnumerator");
+    assert_eq!(generic.short, "TPairEnumerator");
+    assert_eq!(
+        generic.ident,
+        "TDictionary_System__Classes__TComponent_Vcl__Themes__TStyleHook__TPairEnumerator"
+    );
+
+    assert!(d.delphi_class(b"").is_none());
+    assert!(d.delphi_class(b"1Invalid").is_none());
+    assert!(d.delphi_class(b"Has Space").is_none());
+}

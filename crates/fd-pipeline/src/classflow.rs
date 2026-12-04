@@ -715,6 +715,15 @@ pub(crate) fn solve(
     // 2: what has no class at the fixpoint is not known, and a cell, parameter or result it
     // reaches has none either (the lattice's top, which then flows on).
     state.static_readers();
+    // Seed class-field cells from class metadata (e.g. Delphi `vmtFieldTable` typed fields).
+    for c in index.ids() {
+        for f in index.fields(c) {
+            if let Some(target) = f.class {
+                let owner = h.owner(c, f.offset).unwrap_or(c);
+                state.cells.insert(Node::Field(owner.0, f.offset), target.0);
+            }
+        }
+    }
     for (f, u) in program.unknown.iter().enumerate() {
         let u = u.load(Ordering::Relaxed);
         for k in 0..FLOW_SLOTS {

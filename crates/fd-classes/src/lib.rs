@@ -319,8 +319,22 @@ pub enum DerivedName {
     /// `Class::~Class`, `Class::~Class (deleting)`, `Class::Class (constructor candidate)`,
     /// numbered from the second on.
     Structor { class: ClassId, kind: StructorKind, number: u32 },
+    /// A named method from class metadata (e.g., Delphi `vmtMethodTable`), whose name lives at
+    /// [`ClassIndex::method_name`].
+    Method { class: ClassId, name: u32 },
     /// A this-adjusting thunk to `target`.
     Thunk { target: u64, adjust: i64 },
+}
+
+/// A named field from class metadata (e.g., Delphi `vmtFieldTable`), whose name lives at
+/// [`ClassIndex::field_name`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ClassField {
+    pub offset: u32,
+    pub bits: u16,
+    pub name: u32,
+    /// The target class when the field holds a pointer to an instance of a known class.
+    pub class: Option<ClassId>,
 }
 
 /// One class.
@@ -345,6 +359,7 @@ pub struct Class {
     derived: Range<u32>,
     tables: Range<u32>,
     structors: Range<u32>,
+    fields: Range<u32>,
 }
 
 /// Counters for reports.
@@ -389,10 +404,17 @@ pub struct ClassIndex {
     roles: Vec<(u64, Role)>,
     /// (function, its derived name), sorted.
     names: Vec<(u64, DerivedName)>,
+    /// Method names referenced by [`DerivedName::Method`].
+    method_names: Vec<Box<str>>,
+    /// Metadata fields of classes (`Class::fields`), with names in `field_names`.
+    fields: Vec<ClassField>,
+    field_names: Vec<Box<str>>,
     /// (index into `tables`, function whose code refers to its address point), sorted.
     references: Vec<(u32, u64)>,
     /// Entries of the allocation functions of the image (known by name or inferred), sorted.
     allocators: Vec<u64>,
+    /// The class ABI detected for this program.
+    abi: rtti::Abi,
     stats: Stats,
 }
 
@@ -512,6 +534,27 @@ impl ClassIndex {
     /// Every derived name, by function.
     pub fn derived_names(&self) -> &[(u64, DerivedName)] {
         &self.names
+    }
+
+    /// The method name referenced by [`DerivedName::Method::name`].
+    pub fn method_name(&self, id: u32) -> &str {
+        self.method_names.get(id as usize).map_or("", |s| &**s)
+    }
+
+    /// Named fields of class `id` from class metadata, sorted by offset.
+    pub fn fields(&self, id: ClassId) -> &[ClassField] {
+        let r = &self.class(id).fields;
+        &self.fields[r.start as usize..r.end as usize]
+    }
+
+    /// The field name referenced by [`ClassField::name`].
+    pub fn field_name(&self, id: u32) -> &str {
+        self.field_names.get(id as usize).map_or("", |s| &**s)
+    }
+
+    /// The class ABI detected for this program.
+    pub fn abi(&self) -> rtti::Abi {
+        self.abi
     }
 
     /// The classes of the subtree of `id` (itself first, then the derived classes breadth

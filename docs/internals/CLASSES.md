@@ -43,7 +43,7 @@ does not depend on threads.
 | `Slot` | `function` (0: a pure-virtual import or a null slot), `owner`, `kind` (`introduced`, `override`, `inherited`, `pure`, `destructor`, `deleting-destructor`, `thunk`, `unknown`), `status`, `target`/`adjust` (thunks), `folded` |
 | `Structor` | `function`, `class`, `kind` (`constructor`, `destructor`, `deleting-destructor`), `evidence` (`installs`, `slot`, `called-by-dtor`, `frees`, `returns-this`, `after-alloc`, `symbol`), `number` |
 | `Role` | `Slot { class, table, slot }` or `Structor(index)`: a function has several (inherited slots, folded code, a destructor slot) |
-| `DerivedName` | `Virtual { class, offset, slot }`, `Structor { class, kind, number }`, `Thunk { target, adjust }` |
+| `DerivedName` | `Virtual { class, offset, slot }`, `Structor { class, kind, number }`, `Method { class, name }`, `Thunk { target, adjust }` |
 
 Queries (all binary searches or ranges; `subtree`, `implementations`, `base_offset` walk the
 graph):
@@ -70,10 +70,11 @@ can reach; when only the loaded vptr is a constant, `table_at` gives class and s
 
 ## 2. Tables to classes
 
-1. **Tables used**: `fd-data`'s vtables with evidence `symbol`, `rtti`, `msvc`, `layout` or
+1. **Tables used**: `fd-data`'s vtables with evidence `symbol`, `rtti`, `msvc`, `delphi`, `layout` or
    `code` (section 4; `stored` exists only after a run). A table with only `code` evidence has
    no type record (its class is the table, named `class_<hex>`) and the subobject offset its
-   stores give (0, or a secondary table's). The ABI of an image without RTTI: MSVC when it is a
+   stores give (0, or a secondary table's). Delphi VMTs may have 0 user virtual slots (e.g.
+   `TObject`) and are still kept. The ABI of an image without RTTI: MSVC when it is a
    PE whose exception handling is `__CxxFrameHandler3/4`'s, that imports or exports
    MSVC-decorated names or the MSVC C++ runtime, or that Microsoft's linker wrote (the `Rich`
    record of the PE headers); else Itanium (ELF, mingw).
@@ -124,6 +125,21 @@ bases depth first, each descriptor `{td, contained, mdisp, pdisp, vdisp, attribu
 direct bases are entry 1 and each next entry past the previous one's `contained` subtree. A base
 with `pdisp ≥ 0` is virtual (offset `None`). Each base's own hierarchy is read through its
 descriptor's `chd`.
+
+**Delphi** (x64 VMT): each validated VMT address point `vmt` (`vmtSelfPtr` at `self_va = vmt - 0xc8`
+on Delphi 10.4+ or `vmt - 0xb0` on XE2–10.3 equals `vmt`) serves as its class's `type_info`. All
+metadata and built-in `TObject` slots sit at fixed positive offsets from `self_va`: its ShortString
+class name at `*(self_va + 0x40)`, its exact object instance size at `self_va + 0x48`, its single
+non-virtual base at offset 0 via `**(self_va + 0x50)` (null for root classes), the 10 built-in
+`TObject` virtual slots (`Equals`, `GetHashCode`, `ToString`, `SafeCallException`,
+`AfterConstruction`, `BeforeDestruction`, `Dispatch`, `DefaultHandler`, `NewInstance`,
+`FreeInstance`) at `self_va + 0x58 ..= 0xa0` and `Destroy` at `self_va + 0xa8` (recorded on classes
+that introduce or override each slot), its published method table at `*(self_va + 0x30)`
+(`DerivedName::Method`), its published object-reference field table at `*(self_va + 0x28)`
+(`ClassIndex::fields`, feeding field names into `ClassTypes` and field target classes into
+`classflow`), its `vmtTypeInfo` published property table at `*(self_va + 0x20)` (direct/virtual
+`Get<Prop>` / `Set<Prop>` methods and direct backing fields), and its `vmtDynamicTable` at
+`*(self_va + 0x38)` (Windows/VCL `WM_*`/`CM_*`/`CN_*` message and dynamic handlers).
 
 **Robustness.** Every pointer, count and RVA is checked; a record that does not read is
 `Unknown` (its class's hierarchy is `unknown`), never guessed. Base lists of more than 4,096

@@ -335,6 +335,53 @@ impl Demangler {
         }
         Some(self.view())
     }
+
+    /// The class name of a Delphi RTTI ShortString (`TObject`, `TForm`,
+    /// `TList<System.TObject>.TEnumerator`). Keeps the display name as written and builds a valid
+    /// C identifier for `ident`.
+    pub fn delphi_class(&mut self, raw: &[u8]) -> Option<Demangled<'_>> {
+        if raw.is_empty() || raw.len() > 255 {
+            return None;
+        }
+        let first = raw[0];
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        if !raw.iter().all(|&b| matches!(b, b' '..=b'~') && !b.is_ascii_whitespace()) {
+            return None;
+        }
+        let text = std::str::from_utf8(raw).ok()?;
+        self.out.clear();
+        self.scheme = Scheme::Plain;
+        self.out.full.push_str(text);
+        self.out.short.push_str(text.rsplit('.').next().unwrap_or(text));
+        let mut prev_sep = false;
+        for b in raw.iter().copied() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.out.ident.push(b as char);
+                prev_sep = false;
+            } else if b == b'.' {
+                while self.out.ident.ends_with('_') {
+                    self.out.ident.pop();
+                }
+                self.out.ident.push_str("__");
+                prev_sep = true;
+            } else if !prev_sep {
+                self.out.ident.push('_');
+                prev_sep = true;
+            }
+        }
+        while self.out.ident.ends_with('_') {
+            self.out.ident.pop();
+        }
+        if self.out.ident.is_empty() {
+            return None;
+        }
+        if self.out.ident.starts_with(|c: char| c.is_ascii_digit()) {
+            self.out.ident.insert(0, '_');
+        }
+        Some(self.view())
+    }
 }
 
 #[cfg(test)]

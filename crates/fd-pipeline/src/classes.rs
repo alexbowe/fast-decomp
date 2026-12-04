@@ -84,6 +84,16 @@ pub(crate) fn spell(
             }
             Some(Kind::FUNCTION | k)
         }
+        DerivedName::Method { class, name } => {
+            let c = classes.get(class)?;
+            let method = classes.method_name(name);
+            if method.is_empty() {
+                return None;
+            }
+            let _ = write!(display, "{}::{method}", c.name);
+            let _ = write!(ident, "{}__{method}", c.ident);
+            Some(Kind::FUNCTION)
+        }
         DerivedName::Thunk { target, .. } => {
             let t = target_ident(target)?;
             let _ = write!(display, "{t}_thunk");

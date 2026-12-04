@@ -294,7 +294,12 @@ impl Classes {
         for table in statics.vtables.tables.iter().filter(|t| !t.evidence.is_empty()) {
             let Some(bytes) = class_name(view, table.class) else { continue };
             // A `_ZTV` symbol's name is `_ZTV` and the class's mangled type.
-            let Some(class) = demangler.rtti_class(bytes) else { continue };
+            let class = if table.evidence.contains(fd_data::Evidence::DELPHI) {
+                demangler.delphi_class(bytes)
+            } else {
+                demangler.rtti_class(bytes)
+            };
+            let Some(class) = class else { continue };
             let full: Box<str> = class.full.into();
             let mut ident = format!("vtable_{}", class.ident);
             if table.offset_to_top != 0 {

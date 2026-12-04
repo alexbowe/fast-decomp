@@ -59,6 +59,9 @@ pub(crate) struct ClassTypes {
     /// structure names its fields; a base without one takes the names its derived classes'
     /// structures agree on (the base's members are theirs).
     user_fields: Vec<UserField>,
+    /// Named fields from class metadata (e.g., Delphi `vmtFieldTable`), sorted by `(class, offset, bits)`.
+    /// Used when no project `user_fields` entry overrides the field.
+    rtti_fields: Vec<(u32, u32, u16, Box<str>)>,
 }
 
 /// A project's name of a class field: (class, offset, bits, name, float member's name).
@@ -73,7 +76,18 @@ impl ClassTypes {
     ) -> Self {
         let n = classes.classes().len();
         let mut t = ClassTypes { primary: vec![None; n], ..ClassTypes::default() };
-        t.itanium = !classes.classes().iter().any(|c| c.raw.starts_with(".?A"));
+        t.itanium = classes.abi() != fd_classes::rtti::Abi::Delphi
+            && !classes.classes().iter().any(|c| c.raw.starts_with(".?A"));
+        for c in classes.ids() {
+            for f in classes.fields(c) {
+                let name = classes.field_name(f.name);
+                if crate::cnames::usable(name) {
+                    t.rtti_fields.push((c.0, f.offset, f.bits, name.into()));
+                }
+            }
+        }
+        t.rtti_fields.sort_unstable();
+        t.rtti_fields.dedup_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2));
         for c in classes.ids() {
             t.primary[c.index()] =
                 classes.bases(c).iter().find(|b| !b.is_virtual && b.offset == Some(0)).map(|b| b.class);
@@ -384,10 +398,10 @@ impl ClassTypes {
         h
     }
 
-    /// The project's name of the field of `bits` bits at `offset` of class `c` (or of the base
-    /// that holds it): (the integer member's name, the float member's name).
+    /// The project's (or class metadata's) name of the field of `bits` bits at `offset` of class
+    /// `c` (or of the base that holds it): (the integer member's name, the float member's name).
     pub(crate) fn user_field(&self, c: ClassId, offset: u32, bits: u16) -> Option<(&str, Option<&str>)> {
-        if self.user_fields.is_empty() {
+        if self.user_fields.is_empty() && self.rtti_fields.is_empty() {
             return None;
         }
         let mut class = Some(c);
@@ -396,6 +410,9 @@ impl ClassTypes {
             if let Ok(i) = self.user_fields.binary_search_by(|e| (e.0, e.1, e.2).cmp(&(k.0, offset, bits))) {
                 let e = &self.user_fields[i];
                 return Some((&e.3, e.4.as_deref()));
+            }
+            if let Ok(i) = self.rtti_fields.binary_search_by(|e| (e.0, e.1, e.2).cmp(&(k.0, offset, bits))) {
+                return Some((&self.rtti_fields[i].3, None));
             }
             class = self.primary_base(k);
         }
@@ -495,6 +512,11 @@ impl ClassTypes {
                 *candidates.get_mut(n)? = c;
                 n += 1;
             }
+        }
+        if n == 0
+            && let Some(fd_classes::DerivedName::Method { class, .. }) = classes.derived_name(entry)
+        {
+            return Some(class);
         }
         let candidates = &candidates[..n];
         candidates.iter().copied().find(|&b| candidates.iter().all(|&c| self.is_primary_ancestor(b, c)))

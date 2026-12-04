@@ -75,7 +75,9 @@ fn slot_class<'c>(
             .filter(|c| c.name_source != fd_classes::NameSource::Address)
             .map(|c| &*c.name)),
         Some(DerivedName::Virtual { .. }) => Ok(None),
-        Some(DerivedName::Structor { .. } | DerivedName::Thunk { .. }) => Err(()),
+        Some(DerivedName::Structor { .. } | DerivedName::Method { .. } | DerivedName::Thunk { .. }) => {
+            Err(())
+        }
     }
 }
 
