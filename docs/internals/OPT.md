@@ -95,8 +95,13 @@ round:  seed the worklist
         repeat:  drain the worklist (rules below, dead code)
                  control-flow phase   (when an edge changed or a block emptied)
                  parameter phase      (when an edge argument changed or a parameter lost its last use)
-                 conditions over parameters, common subexpressions (when anything changed since their last run;
-                   common subexpressions not when every edit since was a removal: such a run finds nothing)
+                 conditions over parameters, common subexpressions and intra-block load forwarding
+                   (when anything changed since their last run; common subexpressions not when every
+                   edit since was a removal: such a run finds nothing; load forwarding replaces an
+                   intra-block `load addr` with the value of a preceding `store addr, v` or `load
+                   addr` of identical type across no aliasing write, call, unknown effect, or
+                   intrinsic, preserving entries at provably disjoint constant offsets from the same
+                   base pointer)
         until the worklist is empty and no phase is pending
 until a round changes nothing
 ```

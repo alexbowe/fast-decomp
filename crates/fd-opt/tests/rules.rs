@@ -1601,11 +1601,40 @@ fn what_common_subexpressions_must_not_merge() {
     );
     // Each undef is its own unknown value.
     kept("v0:64 = undef.value; v1:64 = undef.value; return [r0=v0, r1=v1]");
-    // Loads read state: two loads of one address are two reads.
-    kept("v0:64 = entryreg r1; v1:64 = load v0; store v0, v0; v2:64 = load v0; return [r0=v1, r1=v2]");
+    // Loads read state: two loads across a potentially aliasing store are two reads.
+    kept(
+        "v0:64 = entryreg r1; v3:64 = entryreg r2; v1:64 = load v0; store v3, v0; v2:64 = load v0; return [r0=v1, r1=v2]",
+    );
     // Subtraction and order comparisons are not commutative.
     kept(
         "v0:64 = entryreg r1; v1:64 = entryreg r2; v2:64 = sub v0, v1; v3:64 = sub v1, v0; return [r0=v2, r1=v3]",
+    );
+}
+
+#[test]
+fn intra_block_store_to_load_and_redundant_load_forwarding() {
+    // Store-to-load forwarding on identical address and width.
+    rule(
+        "v0:64 = entryreg r1; v1:64 = entryreg r2; store v0, v1; v2:64 = load v0; return [r0=v2]",
+        "v0:64 = entryreg r1; v1:64 = entryreg r2; store v0, v1; return [r0=v1]",
+    );
+    // Survives an intervening store to a provably disjoint constant offset on the same base.
+    rule(
+        "v0:64 = entryreg r1; v1:64 = entryreg r2; v2:64 = const 8; v3:64 = add v0, v2; store v0, v1; store v3, v2; v4:64 = load v0; return [r0=v4]",
+        "v0:64 = entryreg r1; v1:64 = entryreg r2; v2:64 = const 8; v3:64 = add v0, v2; store v0, v1; store v3, v2; return [r0=v1]",
+    );
+    // Redundant load with no intervening write.
+    rule(
+        "v0:64 = entryreg r1; v1:64 = load v0; v2:64 = load v0; return [r0=v1, r1=v2]",
+        "v0:64 = entryreg r1; v1:64 = load v0; return [r0=v1, r1=v1]",
+    );
+    // Calls invalidate tracked memory.
+    kept(
+        "v0:64 = entryreg r1; v1:64 = load v0; v2 = call v0 [r1=v0] -> {}; v3:64 = load v0; return [r0=v1, r1=v3]",
+    );
+    // Overlapping offset on the same base invalidates.
+    kept(
+        "v0:64 = entryreg r1; v1:64 = entryreg r2; v2:64 = const 4; v3:64 = add v0, v2; store v0, v1; store v3, v1; v4:64 = load v0; return [r0=v4]",
     );
 }
 
