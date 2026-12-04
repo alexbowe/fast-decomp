@@ -241,6 +241,10 @@ fn every_host_code_generates_decodes_and_executes() {
 
 #[test]
 fn host_code_tables_are_consistent() {
+    if !cfg!(target_arch = "x86_64") {
+        eprintln!("skipped: host is not x86-64");
+        return;
+    }
     let codes = host_codes();
     let grouped = host_codes_by_mnemonic();
     assert_eq!(grouped.iter().map(|(_, c)| c.len()).sum::<usize>(), codes.len());
@@ -291,6 +295,10 @@ fn host_code_tables_are_consistent() {
 
 #[test]
 fn generation_is_a_pure_function_of_the_seed() {
+    if !cfg!(target_arch = "x86_64") {
+        eprintln!("skipped: host is not x86-64");
+        return;
+    }
     let a = Generator::new(Layout::default(), SEED);
     let b = Generator::new(Layout::default(), SEED);
     let other = Generator::new(Layout::default(), SEED + 1);
@@ -312,6 +320,10 @@ fn generation_is_a_pure_function_of_the_seed() {
 
 #[test]
 fn forms_cover_registers_and_addressing_modes() {
+    if !cfg!(target_arch = "x86_64") {
+        eprintln!("skipped: host is not x86-64");
+        return;
+    }
     let generator = Generator::new(Layout::default(), SEED);
     let code = Code::Add_rm32_r32;
     let count = generator.form_count(code);

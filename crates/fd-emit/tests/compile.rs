@@ -26,6 +26,41 @@ fn gcc_available() -> bool {
     Command::new("gcc").arg("--version").output().is_ok_and(|out| out.status.success())
 }
 
+fn run_with_timeout(dir: &Path, limit: std::time::Duration) -> std::process::Output {
+    let exe = dir.join(if cfg!(windows) { "run.exe" } else { "run" });
+    let mut child = Command::new(&exe)
+        .current_dir(dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("compiled test program timed out after {}s", limit.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    std::process::Output { status, stdout: out_thread.join().unwrap(), stderr: err_thread.join().unwrap() }
+}
+
 fn scratch_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -210,7 +245,7 @@ fn run_compiled(name: &str, funcs: &[Function], floats: bool) {
     if let Err(error) = gcc(&dir, &[GCC_FLAGS, &["-O2", "run.c", "-o", "run", "-lm"]].concat()) {
         panic!("gcc rejected {}:\n{error}", dir.join("run.c").display());
     }
-    let out = Command::new("timeout").current_dir(&dir).args(["60", "./run"]).output().unwrap();
+    let out = run_with_timeout(&dir, std::time::Duration::from_secs(60));
     assert!(out.status.success(), "the compiled program failed: {:?}", out.status);
     let actual = String::from_utf8(out.stdout).unwrap();
     for (got, want) in actual.lines().zip(expected.lines()) {
@@ -746,6 +781,10 @@ fn lane_and_float_functions() -> Vec<Function> {
 
 #[test]
 fn lane_and_float_ops_compute_what_the_ir_computes() {
+    if !cfg!(target_arch = "x86_64") {
+        println!("skipped: bit-exact x86-64 NaN sign propagation requires an x86-64 host");
+        return;
+    }
     let funcs = lane_and_float_functions();
     assert!(funcs.len() > 300, "{}", funcs.len());
     run_compiled("lanes_floats", &funcs, true);
@@ -835,8 +874,8 @@ const WINDOW: std::ops::Range<u64> = BUFFER + 192..BUFFER + 448;
 /// results and the buffer afterwards must equal the IR's.
 fn run_memory(name: &str, funcs: &[Function]) {
     use fd_ir::test_isa::{R1, R2};
-    if !gcc_available() {
-        println!("gcc not found: skipping the compiled-C memory comparison");
+    if !cfg!(target_os = "linux") || !gcc_available() {
+        println!("skipped: memory comparison requires Linux mmap(MAP_FIXED_NOREPLACE) and gcc");
         return;
     }
     let dir = scratch_dir(name);
@@ -933,7 +972,7 @@ fn run_memory(name: &str, funcs: &[Function]) {
     if let Err(error) = gcc(&dir, &[GCC_FLAGS, &["-O2", "run.c", "-o", "run", "-lm"]].concat()) {
         panic!("gcc rejected {}:\n{error}", dir.join("run.c").display());
     }
-    let out = Command::new("timeout").current_dir(&dir).args(["60", "./run"]).output().unwrap();
+    let out = run_with_timeout(&dir, std::time::Duration::from_secs(60));
     assert!(out.status.success(), "the compiled program failed: {:?}", out.status);
     let actual = String::from_utf8(out.stdout).unwrap();
     for (got, want) in actual.lines().zip(expected.lines()) {

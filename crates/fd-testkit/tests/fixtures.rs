@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use fd_testkit::cc::{CompileError, cc_available, compile_c, scratch_dir};
+use fd_testkit::cc::{CompileError, cc_available, compile_c, host_cc_available, scratch_dir};
 use fd_testkit::corpus::{Target, Tier, binaries, binaries_for};
 use fd_testkit::generate::{Exclusion, Generator, classify};
 use fd_testkit::iced_x86::Code;
@@ -50,7 +50,7 @@ fn corpus_binaries_are_enumerated_by_target_and_tier() {
 
 #[test]
 fn c_fixtures_are_compiled_once_and_run() {
-    if !cc_available() {
+    if !host_cc_available() {
         eprintln!("skipped: no host C compiler (`cc`)");
         return;
     }
@@ -106,8 +106,8 @@ fn objdump_and_iced_agree_on_a_compiled_function() {
 
 #[test]
 fn objdump_agrees_with_the_generator_on_instruction_lengths() {
-    if !objdump_available() {
-        eprintln!("skipped: objdump is not installed");
+    if !cfg!(target_arch = "x86_64") || !objdump_available() {
+        eprintln!("skipped: needs x86-64 host and `objdump`");
         return;
     }
     let generator = Generator::new(Layout::default(), 77);

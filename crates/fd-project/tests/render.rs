@@ -9,8 +9,10 @@ use fd_project::ctype::{Abi, TypeStore, layout, parse, render};
 
 #[test]
 fn rendered_layouts_match_the_compiler() {
-    if Command::new("cc").arg("--version").output().is_err() {
-        eprintln!("no C compiler: skipped");
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        || Command::new("cc").arg("--version").output().is_err()
+    {
+        eprintln!("skipped: requires x86-64 Linux host C compiler");
         return;
     }
     let original = "\

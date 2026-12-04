@@ -339,8 +339,10 @@ mod tests {
         assert_eq!(classify(Code::Aaa), Err(Exclusion::Not64Bit));
         assert_eq!(classify(Code::Pushad), Err(Exclusion::Not64Bit));
         assert_eq!(classify(Code::Syscall), Err(Exclusion::Refused(Refusal::SystemCall)));
-        assert!(matches!(classify(Code::Jmp_rel16), Err(Exclusion::Unsupported(_))));
-        assert_eq!(classify(Code::Add_rm64_r64), Ok(()));
+        if cfg!(target_arch = "x86_64") {
+            assert!(matches!(classify(Code::Jmp_rel16), Err(Exclusion::Unsupported(_))));
+            assert_eq!(classify(Code::Add_rm64_r64), Ok(()));
+        }
         assert_eq!(classify(Code::Endbr64), Ok(()));
         if !host_has(CpuidFeature::AVX512F) {
             assert_eq!(

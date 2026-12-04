@@ -44,6 +44,41 @@ fn gcc_available() -> bool {
     Command::new("gcc").arg("--version").output().is_ok_and(|out| out.status.success())
 }
 
+fn run_with_timeout(dir: &Path, limit: std::time::Duration) -> std::process::Output {
+    let exe = dir.join(if cfg!(windows) { "run.exe" } else { "run" });
+    let mut child = Command::new(&exe)
+        .current_dir(dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("compiled test program timed out after {}s", limit.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    std::process::Output { status, stdout: out_thread.join().unwrap(), stderr: err_thread.join().unwrap() }
+}
+
 fn scratch_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -395,7 +430,7 @@ fn run_batch(index: usize, cases: &[Case]) -> usize {
         dir.join("run.c").display(),
         String::from_utf8_lossy(&out.stderr)
     );
-    let run = Command::new("timeout").current_dir(&dir).args(["60", "./run"]).output().unwrap();
+    let run = run_with_timeout(&dir, std::time::Duration::from_secs(60));
     assert!(run.status.success(), "the compiled program failed: {:?}", run.status);
     let actual = String::from_utf8(run.stdout).unwrap();
     // The rows a driver prints are numbered in its own order: compare per function.
@@ -541,7 +576,8 @@ int main(void) {{
         .output()
         .unwrap();
     assert!(out.status.success(), "gcc rejected:\n{}\n{source}", String::from_utf8_lossy(&out.stderr));
-    let run = Command::new("./run").current_dir(&dir).output().unwrap();
+    let exe = dir.join(if cfg!(windows) { "run.exe" } else { "run" });
+    let run = Command::new(&exe).current_dir(&dir).output().unwrap();
     // 0x11223344 at byte 24 of the structure, C[7] = 22, the pointer stored whole at B + 5.
     assert_eq!(
         String::from_utf8_lossy(&run.stdout).trim(),

@@ -8,11 +8,13 @@
 //! use fd_testkit::Layout;
 //!
 //! let generator = Generator::new(Layout::default(), 1);
+//! # if cfg!(target_arch = "x86_64") {
 //! for index in 0..generator.form_count(Code::Add_rm64_r64) {
 //!     let instance = generator.instance(Code::Add_rm64_r64, index).unwrap();
 //!     let scenario = generator.scenario(&instance, 0);
 //!     assert!(instance.constraints.iter().all(|c| c.holds(&scenario.state)));
 //! }
+//! # }
 //! ```
 
 use std::fmt;

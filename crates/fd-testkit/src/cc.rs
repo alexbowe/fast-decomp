@@ -70,33 +70,49 @@ fn compile(compiler: &str, file: &str, source: &str, flags: &[&str]) -> Result<P
     parts.push(source.as_bytes());
     parts.extend(flags.iter().map(|f| f.as_bytes()));
     let dir = scratch_dir().join("cc").join(format!("{:016x}", fnv1a64(&parts)));
-    let out = dir.join("out");
+    let exe_suffix = if cfg!(windows) && !flags.contains(&"-c") { ".exe" } else { "" };
+    let out = dir.join(format!("out{exe_suffix}"));
     if out.is_file() {
         return Ok(out);
     }
     std::fs::create_dir_all(&dir).map_err(CompileError::Io)?;
     let src = dir.join(file);
     let tmp_src = dir.join(unique_name(file));
-    let tmp_out = dir.join(unique_name("out"));
+    let tmp_out = dir.join(format!("{}{exe_suffix}", unique_name("out")));
     std::fs::write(&tmp_src, source).map_err(CompileError::Io)?;
-    std::fs::rename(&tmp_src, &src).map_err(CompileError::Io)?;
+    let _ = std::fs::rename(&tmp_src, &src);
+    if !src.is_file() {
+        std::fs::write(&src, source).map_err(CompileError::Io)?;
+    }
     let result = Command::new(compiler).args(flags).arg("-o").arg(&tmp_out).arg(&src).output();
     let output = result.map_err(CompileError::NoCompiler)?;
     if !output.status.success() {
         let _ = std::fs::remove_file(&tmp_out);
         return Err(CompileError::Failed(String::from_utf8_lossy(&output.stderr).into_owned()));
     }
-    std::fs::rename(&tmp_out, &out).map_err(CompileError::Io)?;
+    if let Err(err) = std::fs::rename(&tmp_out, &out) {
+        let _ = std::fs::remove_file(&tmp_out);
+        if !out.is_file() {
+            return Err(CompileError::Io(err));
+        }
+    }
     Ok(out)
 }
 
-/// Whether the host has a C compiler on the path. Tests that need one should print a notice
-/// and return when it is missing.
-pub fn cc_available() -> bool {
+/// Whether the host has a C compiler on the path (regardless of target architecture).
+pub fn host_cc_available() -> bool {
     Command::new("cc").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
-/// Whether the host has a C++ compiler (`c++`) on the path.
+/// Whether the host has a C compiler producing x86-64 ELF fixtures (`cc` on x86-64 Linux).
+/// Tests that compile C fixtures for the x86-64 decompiler should print a notice and return when
+/// this is false.
+pub fn cc_available() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64")) && host_cc_available()
+}
+
+/// Whether the host has a C++ compiler producing x86-64 ELF fixtures (`c++` on x86-64 Linux).
 pub fn cxx_available() -> bool {
-    Command::new("c++").arg("--version").output().is_ok_and(|o| o.status.success())
+    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && Command::new("c++").arg("--version").output().is_ok_and(|o| o.status.success())
 }

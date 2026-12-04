@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 iced-x86 = { workspace = true, features = ["decoder", "encoder", "instr_info", "op_code_info", "intel"] }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 libc.workspace = true
 
 [features]

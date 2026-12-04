@@ -1,6 +1,7 @@
 //! `eval` on float ops against Rust's IEEE-754 arithmetic, the documented NaN rules, and (on an
 //! x86-64 host) what the CPU's SSE instructions produce.
 
+#[cfg(target_arch = "x86_64")]
 use std::hint::black_box;
 
 use fd_ir::{FToIMode, FloatCC, MinMaxKind, Op, RoundMode, Sub, Ty, Value, eval, eval_small};
