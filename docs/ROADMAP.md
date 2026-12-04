@@ -1,0 +1,70 @@
+# Fork Roadmap & Research Notes
+
+Prioritized engineering backlog and research notes for `alexbowe/fast-decomp` (tracking `DimitriFourny/fast-decomp`).
+
+---
+
+## 1. Upstream PRs (Active)
+
+All 8 PRs are branched cleanly off `DimitriFourny/fast-decomp:main` and merged together on `combined`:
+
+| PR | Branch | Summary |
+| --- | --- | --- |
+| [#3](https://github.com/DimitriFourny/fast-decomp/pull/3) | `fd/unshift-switch` | Unshift normalised `switch (v - C)` selectors (`fd-emit`) |
+| [#4](https://github.com/DimitriFourny/fast-decomp/pull/4) | `fd/code-section-strings` | Recognise headered `StrRec` UTF-16LE/UTF-8 literals in `.text` (`fd-data`, `fd-pipeline`) |
+| [#5](https://github.com/DimitriFourny/fast-decomp/pull/5) | `fd/library-constant-args` | Annotate constant POSIX/Win32 API flags from `fd-libdata` (`fd-emit`, `fd-pipeline`) |
+| [#6](https://github.com/DimitriFourny/fast-decomp/pull/6) | `fd/delphi-vmt-rtti` | Native 64-bit Delphi VMT + RTTI recovery (hierarchy, sizes, `Destroy`, `TObject` slots, `vmtMethodTable`, `vmtFieldTable`, `vmtTypeInfo` getters/setters/backing fields, `vmtDynamicTable` `WM_*`/`CM_*`/`CN_*` handlers) |
+| [#7](https://github.com/DimitriFourny/fast-decomp/pull/7) | `fd/stack-struct-types` | Coalesce typed stack structs from library prototypes (`fd-emit`, `fd-pipeline`) |
+| [#8](https://github.com/DimitriFourny/fast-decomp/pull/8) | `fd/opt-store-load-forward` | Intra-block exact store-to-load & redundant-load forwarding (`fd-opt`, `fd-analysis`) |
+| [#9](https://github.com/DimitriFourny/fast-decomp/pull/9) | `fd/emit-short-circuit-if` | Fuse materialized boolean diamonds into short-circuit `&&` / `||` (`fd-emit`) |
+| [#10](https://github.com/DimitriFourny/fast-decomp/pull/10) | `fd/perf-interface-classflow` | Sparse `Relevance` masks, `block_kills` cache, CSR `classflow`, overlapped teardown (~13–14% wall-time cut, byte-identical output) |
+
+---
+
+## 2. Next Engineering Priorities
+
+### P1 — Build & Runtime Speedups (Low Risk, ~20–35% Faster)
+- **PGO (`-C profile-generate` / `llvm-profdata merge` / `-C profile-use`)** on top of `--profile bench-max` (`lto = "fat"`, `codegen-units = 1`, `-C target-cpu=native`). Expected gain: ~10–20% on branch-heavy IR/emit loops.
+- **Optional allocator feature (`--features mimalloc`)** for Windows builds, where the default NT heap serializes concurrent `HeapAlloc`/`HeapFree` across threads. Expected gain: ~10–25% on Windows.
+- **`panic = "abort"`** in `bench-max` (~2–5% smaller code / better icache).
+- *Non-goal:* Redesigning serial phases (`discover`, `classflow` rounds, `merge types`, call-graph scheduling) to chase the ~30–60 ms decode/bandwidth floor. Risks determinism and adds heavy complexity for <0.3 s of wall time.
+
+### P2 — Cross-Platform Benchmark & Eval Harness (`scripts/bench/`)
+Extend `scripts/bench/` (currently Linux-only `systemd-run` + hardcoded corpus + Ghidra only) into a generic, cross-platform (Windows + Linux) benchmark & quality-eval CLI suitable for both public comparisons and an autonomous agent optimization loop:
+- **Generic suite inputs:** accept local binaries, directories, `.zip`/`.tar.gz` archives, or URLs (+ SHA-256) in a `suite.toml` manifest; auto-pair `.pdb`/`.dwp` ground truth and produce stripped inputs.
+- **Pluggable tool adapters:**
+  - `fast-decomp` (any commit/build/flags, e.g. `fd-main` vs `fd-ours`)
+  - `ghidra` (`analyzeHeadless` + `ParallelDecompiler`)
+  - `ida` (`idat64` + batch IDAPython decompile script, enabled when `--ida` path is configured)
+  - `binja` (optional headless adapter)
+- **Performance & memory metrics (median of `--repeat 3`):** wall time, process CPU time, **peak RSS** (Windows Job Objects / `GetProcessMemoryInfo`; Linux cgroups / `getrusage`), first-function latency, thread-count determinism.
+- **Useful quality metrics (no vanity metrics):**
+  - *Tier 1 (Ground truth, when PDB/DWARF/unstripped twin exists):* function discovery precision/recall, parameter-count accuracy, `void` accuracy, class/vcall recovery rate, `selfcheck` behavioral pass rate.
+  - *Tier 2 (Any binary, fast/offline for agent inner loop):* `goto`s per 100 functions, `__unknown` count, unresolved indirect jumps, named-call %, semantic (non-placeholder) identifier %, typed field access % vs raw pointer-offset derefs, tokens/casts per machine instruction.
+  - *Tier 3 (Opt-in blind A/B LLM judge):* deterministic stratified sample matched by entry VA, stripped of tool banners, scored on correctness (hard penalty for dropped args/wrong branches), completeness, readability, and pairwise win rate with Wilson CI. Default: off (configurable via `--judge-cmd`).
+- **Benchmark suites to incorporate:** SQLite, Lua, OpenTTD, Godot (existing corpus), plus **DecompileBench** and **DecBench** tasks (CFG Graph Edit Distance, DWARF type precision, and recompilation matching when applicable).
+- *Metrics explicitly skipped:* raw identifier Shannon entropy (redundant with semantic identifier %) and compression-ratio Kolmogorov proxies (hard to act on compared to direct token/cast/`goto` counts).
+
+### P3 — Output Quality Beyond Both IDA Pro & Ghidra (While Staying Fast)
+1. **SAILR-style compiler-aware structuring** (USENIX Security): invert common compiler jump-threading / loop-inversion / tail-duplication patterns to cut remaining `goto`s cleanly.
+2. **Broader static library signatures (`fd-libid`)**: MSVC CRT/STL across toolsets, MinGW/glibc/musl, and Delphi RTL (`System`, `SysUtils`, `Classes`).
+3. **Expanded system/COM/Win32 type libraries (`fd-libdata`)**: richer structs, enums, and COM vtable interfaces.
+4. **x87 + AVX-512 + inline EH (`try`/`catch`/`finally`)**: remove remaining `__unknown(...)` effects and reunite Windows SEH/C++ funclets with their parent function.
+5. **Deterministic idiomatic naming**: rule-based names for loop counters (`i`/`n`), API-derived buffer/length/status vars, and common helper patterns (zero LLM latency).
+6. **Optional compilable-C mode (`--compilable`)**: emit valid C with a minimal prelude so round-trip **Re-compile Success Rate (RSR)** and normalized asm/CFG similarity (`objdiff`-style) can be measured automatically.
+
+---
+
+## 3. Ecosystem & Fork Research
+
+### Active Forks of `DimitriFourny/fast-decomp`
+- **`alexbowe/fast-decomp`:** 8 upstream PRs (#3–#10) covering Delphi 64-bit VMT/RTTI, `.text` strings, switch unshifting, Win32/POSIX flag comments, typed stack structs, store-to-load forwarding, short-circuit `if` fusion, and performance speedups.
+- **`philpax/fast-decomp`:** 32-bit x86 (IA-32) PE32 & ELF32 support (moving ESP, `cdecl`/`stdcall`/`thiscall`/`fastcall`, x87 state, VC8 EH, signature-0 RTTI, Win32 layout, 19 PE32 fixtures; started from a patch by `trixnz`). High-value candidate to evaluate/merge for 32-bit Windows coverage.
+- **`coah80/fast-decomp`:** Xbox 360 (`XEX2` loader + PowerPC/VMX128 lifter). Niche; out of scope unless targeting console binaries.
+
+### Notable Decompilers & Evaluation Research
+- **SAILR (`angr`):** compiler-aware structuring that removes spurious `goto`s — top algorithmic idea to borrow.
+- **rev.ng:** QEMU TCG frontend (for multi-arch lifting) + LLVM IR passes; strong automatic data-structure recovery and valid re-compilable C output (trade-off: much slower than `fast-decomp`).
+- **dewolf:** human-comprehension-first academic decompiler; good reference for readability idioms where breaking strict 1:1 assembly mirroring helps.
+- **DecompileBench & DecBench (2025–2026):** large-scale real-world evaluation suites combining CFG GED, DWARF type accuracy, recompilation bytematch (RSR), fuzzing coverage equivalence (CER), and calibrated LLM-as-a-Judge.
+- **Dynamic instrumentation (e.g., Frida):** keep out of `fast-decomp`'s static core; integrate via `fast-decomp serve` / `mcp` / `annotate` (`.fdproj`) so runtime-observed types/vtables feed cleanly into static output.
