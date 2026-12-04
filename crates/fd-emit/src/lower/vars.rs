@@ -1,7 +1,7 @@
 //! Variables: one per coalescing class or lone value, their declared type class, and the layout
 //! of the frame locations the text names.
 
-use fd_ir::{Inst, Op, Ty};
+use fd_ir::{Inst, IntCC, Op, Sub, Ty};
 
 use super::{Class, Lower};
 use crate::ast::{Expr, FrameObject, Stmt, Var, VarClass, VarId, VarKind};
@@ -182,6 +182,95 @@ impl Lower<'_, '_> {
         }
     }
 
+    /// `if (c1) { v = 0; } else { v = e; } if (v != 0) { T } else { E }` (and the `v = 1` /
+    /// swapped-arm / `v == 0` variants) becomes `if (!c1 && e) { T } else { E }`, when `v` is a
+    /// local read only by the second `if`'s condition and `e` calls nothing and has no embedded
+    /// assignments. Both forms evaluate `c1` first and `e` under the exact same condition, so
+    /// short-circuiting `&&`/`||` preserves loads and traps.
+    fn fuse_short_circuit_ifs(&mut self, dead: &[crate::StmtId], fused: &mut Vec<crate::StmtId>) {
+        let is_dead = |s: crate::StmtId| dead.binary_search(&s).is_ok();
+        let num_stmts = self.ast.stmts.len();
+        for idx in 0..num_stmts {
+            let id = crate::StmtId::from_u32(idx as u32);
+            if is_dead(id) || fused.contains(&id) {
+                continue;
+            }
+            let Stmt::If { cond: c1, then_body, else_body } = self.ast.stmts[id].stmt else { continue };
+            if self.ast.ty(c1) != Ty::I1 {
+                continue;
+            }
+            let mut next = self.ast.stmts[id].next;
+            while next.is_some() && is_dead(next) {
+                next = self.ast.stmts[next].next;
+            }
+            let Some(next_id) = next.expand() else { continue };
+            if is_dead(next_id) || fused.contains(&next_id) {
+                continue;
+            }
+            let Stmt::If { cond: cond2, then_body: t2, else_body: e2 } = self.ast.stmts[next_id].stmt else {
+                continue;
+            };
+            let Some(then_stmt) = single_live_stmt(self.ast, then_body, dead) else { continue };
+            let Some(else_stmt) = single_live_stmt(self.ast, else_body, dead) else { continue };
+            let (Stmt::Assign { var: vt, value: et }, Stmt::Assign { var: ve, value: ee }) =
+                (self.ast.stmts[then_stmt].stmt, self.ast.stmts[else_stmt].stmt)
+            else {
+                continue;
+            };
+            if vt != ve || self.ast.vars[vt].kind != VarKind::Local {
+                continue;
+            }
+            let var = vt;
+            let bits = self.ast.vars[var].ty.bits();
+            if bits == 0 || bits > 64 || self.t.var_votes[var.index()] != 1 {
+                continue;
+            }
+            let Some(want_nonzero) = match_var_bool_test(self.ast, cond2, var) else { continue };
+            let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let (const_in_then, k, other) = match (self.ast.expr(et), self.ast.expr(ee)) {
+                (Expr::Const(k), _) => (true, k, ee),
+                (_, Expr::Const(k)) => (false, k, et),
+                _ => continue,
+            };
+            if self.ast.ty(other) != self.ast.vars[var].ty || !fusable(self.ast, other, true, 16) {
+                continue;
+            }
+            let k_nonzero = (k & mask) != 0;
+            let v_nonzero = if let Expr::Const(k2) = self.ast.expr(other) {
+                let k2_nonzero = (k2 & mask) != 0;
+                if k_nonzero == k2_nonzero {
+                    continue;
+                }
+                if const_in_then == k_nonzero { c1 } else { self.negate(c1) }
+            } else {
+                let Some(b2) = nonzero_cond(self.ast, other) else { continue };
+                match (const_in_then, k_nonzero) {
+                    (true, false) => {
+                        let not_c1 = self.negate(c1);
+                        self.ast.push_expr(Ty::I1, Expr::And(not_c1, b2))
+                    }
+                    (false, false) => self.ast.push_expr(Ty::I1, Expr::And(c1, b2)),
+                    (true, true) => self.ast.push_expr(Ty::I1, Expr::Or(c1, b2)),
+                    (false, true) => {
+                        let not_c1 = self.negate(c1);
+                        self.ast.push_expr(Ty::I1, Expr::Or(not_c1, b2))
+                    }
+                }
+            };
+            let (new_cond, new_then, new_else) = if want_nonzero {
+                (v_nonzero, t2, e2)
+            } else if e2.is_some() {
+                (v_nonzero, e2, t2)
+            } else {
+                (self.negate(v_nonzero), t2, e2)
+            };
+            self.ast.stmts[next_id].stmt =
+                Stmt::If { cond: new_cond, then_body: new_then, else_body: new_else };
+            self.t.var_votes[var.index()] = 0;
+            fused.push(id);
+        }
+    }
+
     /// Leaves out the assignments of local variables nothing reads (left behind by narrowed
     /// definitions, which read less than the IR does): a pure value whose evaluation can neither
     /// trap nor call. Reads are counted over every expression node, so this only errs on the
@@ -193,7 +282,7 @@ impl Lower<'_, '_> {
         votes.resize(ast.vars.len(), 0);
         for node in ast.exprs.iter() {
             if let Expr::Var(var) = node.expr {
-                votes[var.index()] = 1;
+                votes[var.index()] = votes[var.index()].saturating_add(1);
             }
         }
         // A register output of a call or unknown effect whose variable nothing reads (the base of
@@ -236,6 +325,7 @@ impl Lower<'_, '_> {
         self.stats.dead_assigns += removed.len() as u32;
         let mut fused = core::mem::take(&mut self.t.fused);
         fused.clear();
+        self.fuse_short_circuit_ifs(&removed, &mut fused);
         self.fuse_returns(&removed, &mut fused);
         removed.extend_from_slice(&fused);
         self.t.fused = fused;
@@ -954,4 +1044,70 @@ fn fusable(ast: &crate::Ast, expr: crate::ExprId, loads_ok: bool, depth: u32) ->
         Expr::Intrinsic { args, .. } => ast.expr_list(args).iter().all(|&a| inner(a)),
         Expr::Call(_) | Expr::Seq { .. } => false,
     }
+}
+
+/// Returns the single non-dead statement in the body headed by `head`, if there is exactly one.
+fn single_live_stmt(
+    ast: &crate::Ast,
+    mut head: crate::StmtId,
+    dead: &[crate::StmtId],
+) -> Option<crate::StmtId> {
+    while head.is_some() && dead.binary_search(&head).is_ok() {
+        head = ast.stmts[head].next;
+    }
+    let first = head.expand()?;
+    let mut rest = ast.stmts[first].next;
+    while rest.is_some() && dead.binary_search(&rest).is_ok() {
+        rest = ast.stmts[rest].next;
+    }
+    rest.is_none().then_some(first)
+}
+
+/// Recognises `var`, `!var`, `var != 0`, or `var == 0`, returning `Some(true)` for nonzero and
+/// `Some(false)` for zero.
+fn match_var_bool_test(ast: &crate::Ast, cond: crate::ExprId, var: VarId) -> Option<bool> {
+    match ast.expr(cond) {
+        Expr::Var(v) if v == var => Some(true),
+        Expr::Not(inner) if matches!(ast.expr(inner), Expr::Var(v) if v == var) => Some(false),
+        Expr::Op { op: Op::ICmp, sub, args, .. } if sub.lane().is_scalar() => {
+            let cc = IntCC::from_raw(sub.kind())?;
+            if !matches!(cc, IntCC::Eq | IntCC::Ne) {
+                return None;
+            }
+            let matches = (matches!(ast.expr(args[0]), Expr::Var(v) if v == var)
+                && matches!(ast.expr(args[1]), Expr::Const(0)))
+                || (matches!(ast.expr(args[1]), Expr::Var(v) if v == var)
+                    && matches!(ast.expr(args[0]), Expr::Const(0)));
+            matches.then_some(cc == IntCC::Ne)
+        }
+        _ => None,
+    }
+}
+
+/// Converts a scalar integer expression into a 1-bit `expr != 0` condition, stripping a `zext` or
+/// `sext` from `i1`.
+fn nonzero_cond(ast: &mut crate::Ast, expr: crate::ExprId) -> Option<crate::ExprId> {
+    let ty = ast.ty(expr);
+    if ty == Ty::I1 {
+        return Some(expr);
+    }
+    if let Expr::Op { op: Op::ZExt | Op::SExt, sub, args, .. } = ast.expr(expr)
+        && sub.lane().is_scalar()
+        && ast.ty(args[0]) == Ty::I1
+    {
+        return Some(args[0]);
+    }
+    if ty.bits() > 64 {
+        return None;
+    }
+    let zero = ast.push_expr(ty, Expr::Const(0));
+    Some(ast.push_expr(
+        Ty::I1,
+        Expr::Op {
+            op: Op::ICmp,
+            sub: Sub::kind_only(IntCC::Ne as u8),
+            aux: 0,
+            args: [expr, zero, crate::ExprId::NONE],
+        },
+    ))
 }

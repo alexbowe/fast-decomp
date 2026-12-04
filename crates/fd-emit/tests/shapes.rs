@@ -2418,4 +2418,108 @@ b0:
     let overlapping = Facts { frame_structs: &[(-48, 0, 28)], ..facts };
     let text = support::emit_with(ir, &overlapping, &fd_emit::NoNames, EmitOptions::default());
     assert!(!text.contains("struct MemInfo"), "{text}");
+/// A materialized boolean diamond `if (c1) { v = 0; } else { v = e; } if (v == 0) { A } else { B }`
+/// (common for range-guarded bitset checks and unoptimized short-circuit `&&`/`||`) fuses into a
+/// single short-circuit `if` when `v` is read only by the second condition, while keeping the
+/// variable intact whenever `v` is also read afterwards.
+#[test]
+fn short_circuit_materialized_boolean_if_fuses() {
+    let and_ir = r#"func @0x1400 isa=test form=ssa {
+b0:
+  v0:64 = entryreg r1
+  v1:8 = trunc v0
+  v2:8 = const 31
+  v3:1 = ugt v1, v2
+  branch v3, b2, b1
+b1:
+  v4:32 = const 1
+  v5:8 = and v1, v2
+  v6:32 = shl v4, v5
+  v7:32 = const 0x340044
+  v8:32 = and v6, v7
+  v9:32 = const 0
+  v10:1 = ne v8, v9
+  v11:8 = zext v10
+  jump b3(v11)
+b2:
+  v12:8 = const 0
+  jump b3(v12)
+b3(v13:8):
+  v14:8 = const 0
+  v15:1 = eq v13, v14
+  branch v15, b5, b4
+b4:
+  v16:64 = const 10
+  jump b6(v16)
+b5:
+  v17:64 = const 20
+  jump b6(v17)
+b6(v18:64):
+  return [r0=v18]
+}"#;
+    let text = support::emit_with(and_ir, &Facts::default(), &fd_emit::NoNames, EmitOptions::default());
+    assert!(text.contains("<= 31 && "), "expected fused && condition:\n{text}");
+    assert!(!text.contains("== 0)"), "expected redundant flag test removed:\n{text}");
+
+    // `||` variant: `if (r1 == 0) { v = 1; } else { v = (r2 != 0); } if (v != 0) { return 10; }`.
+    let or_ir = r#"func @0x1410 isa=test form=ssa {
+b0:
+  v0:64 = entryreg r1
+  v1:64 = entryreg r2
+  v2:64 = const 0
+  v3:1 = eq v0, v2
+  branch v3, b1, b2
+b1:
+  v4:8 = const 1
+  jump b3(v4)
+b2:
+  v5:1 = ne v1, v2
+  v6:8 = zext v5
+  jump b3(v6)
+b3(v7:8):
+  v8:8 = const 0
+  v9:1 = ne v7, v8
+  branch v9, b4, b5
+b4:
+  v10:64 = const 10
+  jump b6(v10)
+b5:
+  v11:64 = const 20
+  jump b6(v11)
+b6(v12:64):
+  return [r0=v12]
+}"#;
+    let text = support::emit_with(or_ir, &Facts::default(), &fd_emit::NoNames, EmitOptions::default());
+    assert!(text.contains("== 0 || "), "expected fused || condition:\n{text}");
+
+    // Guard: when the flag variable is also returned, it must not be fused away.
+    let live_ir = r#"func @0x1420 isa=test form=ssa {
+b0:
+  v0:64 = entryreg r1
+  v1:64 = entryreg r2
+  v2:64 = const 0
+  v3:1 = eq v0, v2
+  branch v3, b1, b2
+b1:
+  v4:8 = const 0
+  jump b3(v4)
+b2:
+  v5:1 = ne v1, v2
+  v6:8 = zext v5
+  jump b3(v6)
+b3(v7:8):
+  v8:8 = const 0
+  v9:1 = ne v7, v8
+  branch v9, b4, b5
+b4:
+  v10:64 = zext v7
+  jump b6(v10)
+b5:
+  v11:64 = const 20
+  jump b6(v11)
+b6(v12:64):
+  return [r0=v12]
+}"#;
+    let text = support::emit_with(live_ir, &Facts::default(), &fd_emit::NoNames, EmitOptions::default());
+    assert!(!text.contains(" && "), "live flag must not fuse:\n{text}");
 }
