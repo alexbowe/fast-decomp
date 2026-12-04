@@ -1909,14 +1909,29 @@ impl Printer<'_> {
         self.out.push(')');
     }
 
+    /// The constant value and bit width of a call argument expression, unwrapping a scalar `zext`.
+    fn constant_arg(&self, expr: ExprId) -> Option<(u64, u32)> {
+        let ast = self.ast;
+        match ast.expr(expr) {
+            Expr::Const(imm) => Some((imm, ast.ty(expr).bits())),
+            Expr::Op { op: Op::ZExt, sub, args, .. } if sub.lane().is_scalar() => match ast.expr(args[0]) {
+                Expr::Const(imm) => Some((imm, ast.ty(args[0]).bits())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The shown operands of an effect, then (when `with_outs`) its outputs other than the
     /// primary one as `/*out reg*/ &var`.
     pub(crate) fn effect_args(&mut self, effect: &Effect, with_outs: bool) {
         let ast = self.ast;
         let isa = self.input.func.isa();
         let args = ast.effect_args(effect);
+        let callee_name =
+            (with_outs && effect.from_fact).then(|| callee_lib_name(ast, self.input.names, effect)).flatten();
         let mut first = true;
-        for &index in ast.effect_shown(effect) {
+        for (arg_pos, &index) in ast.effect_shown(effect).iter().enumerate() {
             let Some(arg) = args.get(index as usize) else { continue };
             let leading = first;
             if !core::mem::take(&mut first) {
@@ -1969,6 +1984,17 @@ impl Printer<'_> {
                 }
                 _ if self.is_pointer_offset(arg.value) => self.pointer_offset(arg.value, Ctx::NONE),
                 _ => self.expr(arg.value, Want::Arg, Ctx::NONE),
+            }
+            if let Some(callee) = callee_name
+                && let Some((imm, bits)) = self.constant_arg(arg.value)
+            {
+                let before = self.out.len();
+                self.out.push_str(" /* ");
+                if self.input.names.call_arg_constant(callee, arg_pos, imm, bits, self.out) {
+                    self.out.push_str(" */");
+                } else {
+                    self.out.truncate(before);
+                }
             }
         }
         if !with_outs {
@@ -2268,6 +2294,30 @@ pub(crate) fn names_address(names: &dyn crate::Names, func: &fd_ir::Function, im
 /// A call of an import without a fact (see `Printer::untyped_import_call`).
 pub(crate) fn untyped_import_call(input: &crate::EmitInput<'_>, effect: &Effect) -> bool {
     untyped_import(input.names, effect)
+}
+
+/// The library-facing name of `effect`'s callee, when known (an import or a named direct target,
+/// following plain-jump thunks). Used only to annotate constant call arguments.
+fn callee_lib_name<'n>(
+    ast: &crate::ast::Ast,
+    names: &'n dyn crate::Names,
+    effect: &Effect,
+) -> Option<&'n str> {
+    if let Some(va) = effect.direct {
+        let target = names.forwards_to(va).unwrap_or(va);
+        return names.import_name(target).or_else(|| names.function_name(target));
+    }
+    if let Some(name) = names.import_at(effect.va) {
+        return Some(name);
+    }
+    match ast.expr(effect.target) {
+        Expr::Const(imm) => names.import_name(Va(imm)).or_else(|| names.function_name(Va(imm))),
+        Expr::Load(slot) => match ast.expr(slot) {
+            Expr::Const(imm) => names.import_name(Va(imm)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// [`untyped_import_call`] from the resolver.

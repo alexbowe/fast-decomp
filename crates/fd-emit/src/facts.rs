@@ -413,6 +413,21 @@ pub trait Names {
     fn class_type(&self, _class: u32) -> Option<&str> {
         None
     }
+
+    /// Writes a symbolic spelling for constant argument `param` (0-based) of library function
+    /// `callee` (`O_WRONLY | O_CREAT`, `MEM_RESERVE`, `0644`) into `out`, returning `true` when
+    /// one was written. Printed as an inline comment beside the numeric literal so the C remains
+    /// self-contained without system headers.
+    fn call_arg_constant(
+        &self,
+        _callee: &str,
+        _param: usize,
+        _value: u64,
+        _bits: u32,
+        _out: &mut String,
+    ) -> bool {
+        false
+    }
 }
 
 /// The resolver that knows nothing.

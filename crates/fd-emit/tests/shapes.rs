@@ -2301,4 +2301,68 @@ b5:
     // variable read if `v7` coalesced with `v1`.
     let text = support::emit(ir);
     assert!(text.contains("switch ("), "{text}");
+/// Constant arguments to known library calls print their symbolic spelling as an inline comment
+/// when `Names::call_arg_constant` answers, keeping the emitted C self-contained.
+#[test]
+fn library_constant_call_arguments_are_annotated() {
+    struct LibNames;
+    impl Names for LibNames {
+        fn import_name(&self, va: Va) -> Option<&str> {
+            (va == Va(0x402000)).then_some("VirtualAlloc")
+        }
+
+        fn call_arg_constant(
+            &self,
+            callee: &str,
+            param: usize,
+            value: u64,
+            _bits: u32,
+            out: &mut String,
+        ) -> bool {
+            match (callee, param, value) {
+                ("VirtualAlloc", 2, 0x2000) => {
+                    out.push_str("MEM_RESERVE");
+                    true
+                }
+                ("VirtualAlloc", 3, 4) => {
+                    out.push_str("PAGE_READWRITE");
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    let ir = r#"func @0x1500 isa=test form=ssa {
+b0:
+  v0:64 = entryreg r1
+  v1:64 = entryreg r2
+  v2:64 = const 0x2000
+  v3:64 = const 4
+  v4:64 = const 0x402000
+  v5 = call v4 direct=0x402000 [r1=v0, r2=v1, r3=v2, r4=v3] -> {r0}
+  v6:64 = calldef v5, r0
+  return [r0=v6]
+}"#;
+    let call_args = [Inst::from_u32(0), Inst::from_u32(1), Inst::from_u32(2), Inst::from_u32(3)];
+    let calls = [CallFact {
+        call: Inst::from_u32(5),
+        args: &call_args,
+        results: &[R0],
+        likely: false,
+        open: false,
+        unset: &[],
+        removable_stores: &[],
+        narrow: &[],
+        narrow_likely: &[],
+        vcall: None,
+        this_cast: None,
+    }];
+    let facts = Facts {
+        calls: &calls,
+        result: Some(ResultFact { regs: &[R0], ty: None, bits: 0, likely: false }),
+        ..Facts::default()
+    };
+    let text = support::emit_with(ir, &facts, &LibNames, EmitOptions::default());
+    assert!(text.contains("VirtualAlloc(r1, r2, 8192 /* MEM_RESERVE */, 4 /* PAGE_READWRITE */)"), "{text}");
 }

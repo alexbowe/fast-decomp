@@ -1163,6 +1163,7 @@ impl Worker {
             data,
             uses: &self.data_uses,
             class_types: session.class_types(),
+            library: session.library(),
         };
         let classes = ClassCtx {
             index: session.class_index(),

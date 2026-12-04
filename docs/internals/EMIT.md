@@ -150,7 +150,11 @@ Rules the printer follows:
   (declared `uint8_t g_eb692[]` in `globals.h`, DATA.md section 2). Such a name has the pointer
   representation: where an integer is needed it gets the cast any pointer gets (`v = (uint64_t)"select 1";`).
   So does the value of a call of an import without a fact (its library prototype may return a
-  pointer): `v = (uint64_t)calloc(..)`.
+  pointer): `v = (uint64_t)calloc(..)`. Constant integer arguments to known library calls whose
+  parameter has a curated constant set (`fd_libdata::Library::constant_set`, via
+  `Names::call_arg_constant`) carry their symbolic spelling as an inline comment beside the literal
+  (`VirtualAlloc(p, sz, 8192 /* MEM_RESERVE */, 4 /* PAGE_READWRITE */)`), keeping the C
+  self-contained without system headers.
 - **Floating-point constants.** A constant wanted as a float (an operand of a float operation)
   and a constant passed in a vector argument register (`xmm0`–`xmm3` on Win64, `xmm0`–`xmm7` on
   System V) print as a float literal with exactly its bits: Rust's shortest decimal form, which C

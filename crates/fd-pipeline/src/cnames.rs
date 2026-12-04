@@ -338,6 +338,8 @@ pub(crate) struct EmitNames<'a> {
     pub uses: &'a [fd_data::Use],
     /// The class layouts' vtable types (CLASSES.md part 2).
     pub class_types: &'a crate::classtypes::ClassTypes,
+    /// The library database for symbolic constant-argument annotations.
+    pub library: Option<&'a fd_libdata::Library>,
 }
 
 impl fd_emit::Names for EmitNames<'_> {
@@ -479,6 +481,23 @@ impl fd_emit::Names for EmitNames<'_> {
     fn vtable_type(&self, table: u32) -> Option<&str> {
         let name = self.class_types.vtbl(fd_classes::ClassId(table));
         (!name.is_empty()).then_some(name)
+    }
+
+    fn call_arg_constant(&self, callee: &str, param: usize, value: u64, bits: u32, out: &mut String) -> bool {
+        let Some(library) = self.library else { return false };
+        let Some(set) = library.constant_set(callee, param) else {
+            return false;
+        };
+        let param_bits = library
+            .lookup_c_name(callee)
+            .and_then(|proto| {
+                let par = library.params(proto).get(param)?;
+                library.types(proto).layout(par.ty, &|_| None)
+            })
+            .and_then(|layout| u32::try_from(layout.size.saturating_mul(8)).ok())
+            .unwrap_or(bits)
+            .clamp(1, 64);
+        set.write(value, param_bits, out).unwrap_or(false)
     }
 }
 
