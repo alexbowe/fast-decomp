@@ -1,6 +1,20 @@
 # Fork Roadmap & Research Notes
 
-Prioritized engineering backlog and research notes for `alexbowe/fast-decomp` (tracking `DimitriFourny/fast-decomp`).
+Prioritized engineering backlog, product positioning, licensing notes, and research for `alexbowe/fast-decomp` (tracking `DimitriFourny/fast-decomp`).
+
+---
+
+## 0. Positioning & Licensing
+
+### Target Market
+**Agentic decompilation of large, complex binaries** (hundreds of MB to 1 GB+, 100k–1M+ functions, heavily optimized C++/Delphi/legacy code, and complex/obfuscated control flow). At this scale, cold-start wall time, peak RSS memory, incremental on-demand latency, and resistance to messy CFGs directly determine whether an AI agent can explore a binary effectively.
+
+### License & Commercial Use
+- **`fast-decomp` core:** **MIT License** ([LICENSE](../LICENSE)) — permits commercial use, modification, proprietary forks, and selling binaries/services, provided copyright and license notices are preserved.
+- **Rust dependencies (`Cargo.lock`):** All permissive (**MIT**, **Apache-2.0**, and **MIT/NCSA** for `msvc-demangler`). Include their notices in binary distributions.
+- **Data provenance items to review before commercial redistribution** (see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md); not legal advice):
+  1. Five Darwin-only files in `crates/fd-libdata/data/open-decomp/` (`c.txt`, `posix.txt`, `corefoundation.txt`, `types-darwin-arm64.txt`, `darwin.txt`) derived from macOS SDK headers — unused for x86-64 PE/ELF and removable with zero x86-64 output change.
+  2. `crates/fd-libid/data/msvc/*.libsig` derived from Microsoft runtime DLLs/PDBs — already isolated behind the `msvc-signatures` Cargo feature so commercial builds can disable or replace them with clean-room signatures.
 
 ---
 
@@ -27,7 +41,10 @@ All 8 PRs are branched cleanly off `DimitriFourny/fast-decomp:main` and merged t
 - **PGO (`-C profile-generate` / `llvm-profdata merge` / `-C profile-use`)** on top of `--profile bench-max` (`lto = "fat"`, `codegen-units = 1`, `-C target-cpu=native`). Expected gain: ~10–20% on branch-heavy IR/emit loops.
 - **Optional allocator feature (`--features mimalloc`)** for Windows builds, where the default NT heap serializes concurrent `HeapAlloc`/`HeapFree` across threads. Expected gain: ~10–25% on Windows.
 - **`panic = "abort"`** in `bench-max` (~2–5% smaller code / better icache).
-- *Non-goal:* Redesigning serial phases (`discover`, `classflow` rounds, `merge types`, call-graph scheduling) to chase the ~30–60 ms decode/bandwidth floor. Risks determinism and adds heavy complexity for <0.3 s of wall time.
+- *Architectural note on chasing the ~30–60 ms decode/bandwidth floor:* Redesigning serial phases (`discover`, `classflow` rounds, `merge types`, bottom-up call-graph scheduling) to shave 0.5 s → 0.2 s on medium binaries is high risk (threatens thread-count determinism) and low ROI. For **very large binaries (500 MB–1 GB+, 500k+ functions)**, the right architectural multipliers instead are:
+  - **Persistent on-disk analysis cache** (reopening a huge binary in milliseconds instead of re-running discovery/classflow every session).
+  - **Demand-first / lazy `serve` startup** (answer agent queries on target functions immediately without blocking on every cold leaf function).
+  - **Peak RSS reduction** (keep memory flat/bounded on 500k+ function binaries — tracked by the benchmark harness).
 
 ### P2 — Cross-Platform Benchmark & Eval Harness (`scripts/bench/`)
 Extend `scripts/bench/` (currently Linux-only `systemd-run` + hardcoded corpus + Ghidra only) into a generic, cross-platform (Windows + Linux) benchmark & quality-eval CLI suitable for both public comparisons and an autonomous agent optimization loop:
@@ -52,6 +69,11 @@ Extend `scripts/bench/` (currently Linux-only `systemd-run` + hardcoded corpus +
 4. **x87 + AVX-512 + inline EH (`try`/`catch`/`finally`)**: remove remaining `__unknown(...)` effects and reunite Windows SEH/C++ funclets with their parent function.
 5. **Deterministic idiomatic naming**: rule-based names for loop counters (`i`/`n`), API-derived buffer/length/status vars, and common helper patterns (zero LLM latency).
 6. **Optional compilable-C mode (`--compilable`)**: emit valid C with a minimal prelude so round-trip **Re-compile Success Rate (RSR)** and normalized asm/CFG similarity (`objdiff`-style) can be measured automatically.
+7. **Complex / hardened binary resilience** (for large & heavily transformed code):
+   - Control-flow unflattening (state-machine dispatcher detection & edge recovery).
+   - Opaque predicate folding & dead-branch elimination (`fd-opt`).
+   - Stronger indirect-jump / jump-table recovery and virtual-call resolution on huge binaries.
+   - Graceful handling of massive functions (avoiding size cut-offs where possible, bounding per-function memory).
 
 ---
 

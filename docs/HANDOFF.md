@@ -60,17 +60,19 @@ Then re-merge updated `fd/*` branches into `combined` and reinstall locally.
 
 See [ROADMAP.md](ROADMAP.md) for full design details and research notes:
 
-1. **Shepherd PRs #3–#10** on `DimitriFourny/fast-decomp` as maintainer feedback arrives.
-2. **PGO + optional `mimalloc` + `panic=abort` build script**: benchmark `bench-max` vs `bench-max + PGO + mimalloc` on SQLite and large PE/ELF binaries.
-3. **Upgrade `scripts/bench/` into a cross-platform benchmark & eval harness**:
+1. **Shepherd PRs #3–#10** on `DimitriFourny/fast-decomp` as maintainer feedback arrives *(the recurring check on the previous machine was disabled — check manually or start a new schedule on the work laptop)*.
+2. **Low-risk speedups first (P1)**: PGO (`-C profile-generate` / `-C profile-use`) + optional `mimalloc` feature (especially for Windows) + `panic=abort` in `bench-max`; benchmark wall time & peak RSS.
+3. **Upgrade `scripts/bench/` into a cross-platform benchmark & eval harness (P2)**:
    - Drop-in binary / dir / `.zip` / URL `suite.toml` inputs (with optional PDB/DWARF ground truth).
    - Adapters for `fast-decomp` (multi-commit comparison), `ghidra`, and `ida` (`--ida /path/to/idat64`).
-   - Measure wall time, CPU time, peak RSS (Windows Job Objects + Linux cgroups), `--repeat 3` median.
-   - Tier 1 ground-truth accuracy + Tier 2 structural quality (`goto`s, `__unknown`, named-call %, semantic identifier %, typed fields, tokens/casts) + opt-in Tier 3 blind LLM A/B judge.
-   - Run on SQLite (ELF & PE) + OpenTTD/Godot to get real `fast-decomp` vs Ghidra vs IDA Pro numbers.
-4. **Update fork `README.md`** headline with measured `Nx faster` numbers once confirmed.
-5. **Output quality & coverage next wave**:
-   - SAILR-style compiler-aware structuring (`fd-structure` / `fd-opt`).
+   - Measure wall time, CPU time, **peak RSS** (Windows Job Objects + Linux cgroups), `--repeat 3` median.
+   - Tier 1 ground-truth accuracy + Tier 2 structural quality (`goto`s, `__unknown`, named-call %, semantic identifier %, typed fields, tokens/casts) + opt-in Tier 3 blind LLM A/B judge (default off).
+   - Run on SQLite (ELF & PE) + OpenTTD/Godot (plus DecompileBench/DecBench) to get real `fast-decomp` vs Ghidra vs IDA Pro numbers.
+4. **Update fork `README.md`** with concise speed headline (`200–540× faster than Ghidra on whole-program x86-64 decompilation.`, plus measured IDA multiple once benchmarked).
+5. **Scale & output quality next wave (P3)**:
+   - Large-binary scaling (persistent disk cache, demand-first `serve`, peak RSS optimization for 500k+ function binaries).
+   - SAILR-style compiler-aware structuring (`fd-structure` / `fd-opt`) + complex/flattened CFG & opaque-predicate simplification.
    - Broader static library signatures (`fd-libid`) and Win32/COM types (`fd-libdata`).
    - Evaluate merging/porting 32-bit x86 (IA-32) support from `philpax/fast-decomp`.
-   - Explore `--compilable` C export mode for round-trip recompilation matching (DecBench / DecompileBench).
+   - Explore `--compilable` C export mode for round-trip recompilation matching (RSR / normalized CFG GED).
+   - Keep `fast-decomp` strictly static; integrate dynamic tools (e.g., Frida) externally via `serve` / `mcp` / `annotate` (`.fdproj`).
