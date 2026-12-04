@@ -651,6 +651,67 @@ impl Lower<'_, '_> {
         uses.sort_unstable();
         uses.dedup();
         let frame = &mut self.ast.frame;
+        let private = self.facts.private_frame;
+        // Typed stack structures (e.g., library records passed by address): coalesce every
+        // contained use into one struct object when its range is disjoint from stack parameters,
+        // private frame ranges, and partially overlapping accesses.
+        let mut accepted_structs: Vec<(i64, i64, u32, u32)> = Vec::new();
+        for &(offset, struct_id, size) in self.facts.frame_structs {
+            if offset >= 0 || size == 0 {
+                continue;
+            }
+            let Some(end) = offset.checked_add(i64::from(size)).filter(|&e| e <= 0) else { continue };
+            if !self
+                .facts
+                .structs
+                .get(struct_id as usize)
+                .is_some_and(|s| s.pointer.is_none() && crate::print::text::is_identifier(s.name))
+            {
+                continue;
+            }
+            if slots
+                .iter()
+                .any(|slot| slot.offset < end && slot.offset.saturating_add(i64::from(slot.size)) > offset)
+            {
+                continue;
+            }
+            if private
+                .iter()
+                .any(|&(p_start, p_size)| p_start < end && p_start.saturating_add(i64::from(p_size)) > offset)
+            {
+                continue;
+            }
+            if accepted_structs.iter().any(|&(s_start, s_end, ..)| s_start < end && s_end > offset) {
+                continue;
+            }
+            let mut has_use = false;
+            let mut partial = false;
+            for item in uses.iter() {
+                if item.size == 0 {
+                    if item.offset >= offset && item.offset < end {
+                        has_use = true;
+                    }
+                } else {
+                    let item_end = item.offset.saturating_add(i64::from(item.size));
+                    if item.offset < end && item_end > offset {
+                        if item.offset >= offset && item_end <= end {
+                            has_use = true;
+                        } else {
+                            partial = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if has_use && !partial {
+                accepted_structs.push((offset, end, struct_id, size));
+            }
+        }
+        if !accepted_structs.is_empty() {
+            uses.retain(|item| {
+                !accepted_structs.iter().any(|&(start, end, ..)| item.offset >= start && item.offset < end)
+            });
+        }
         // Accesses first: merge the ones that overlap.
         for item in uses.iter().filter(|item| item.size != 0) {
             let end = item.offset.saturating_add(i64::from(item.size));
@@ -666,7 +727,13 @@ impl Lower<'_, '_> {
                 // Only the sizes of C integer types are scalars.
                 _ => {
                     let scalar = matches!(item.size, 1 | 2 | 4 | 8 | 16);
-                    frame.push(FrameObject { offset: item.offset, size: item.size, scalar, param: None })
+                    frame.push(FrameObject {
+                        offset: item.offset,
+                        size: item.size,
+                        scalar,
+                        param: None,
+                        struct_id: None,
+                    })
                 }
             }
         }
@@ -684,7 +751,16 @@ impl Lower<'_, '_> {
                 }
                 continue;
             }
-            frame.push(FrameObject { offset: item.offset, size: 0, scalar: false, param: None });
+            frame.push(FrameObject {
+                offset: item.offset,
+                size: 0,
+                scalar: false,
+                param: None,
+                struct_id: None,
+            });
+        }
+        for &(offset, _, struct_id, size) in &accepted_structs {
+            frame.push(FrameObject { offset, size, scalar: false, param: None, struct_id: Some(struct_id) });
         }
         for slot in &self.t.param_slots {
             frame.push(FrameObject {
@@ -692,6 +768,7 @@ impl Lower<'_, '_> {
                 size: slot.size,
                 scalar: true,
                 param: Some(slot.param),
+                struct_id: None,
             });
         }
         frame.sort_unstable_by_key(|object| (object.offset, object.param.is_none()));
@@ -699,7 +776,6 @@ impl Lower<'_, '_> {
         // Size the address-only objects: up to the next object, and not across the stack pointer
         // at entry or into a range only the function's own accesses reach (P8(b)).
         let word = i64::from(self.func.isa().ptr_bits / 8).max(1);
-        let private = self.facts.private_frame;
         for index in 0..frame.len() {
             if frame[index].size != 0 {
                 continue;

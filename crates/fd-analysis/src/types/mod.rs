@@ -374,6 +374,9 @@ pub struct Types {
     /// goes to, sorted by value.
     pub flow_locals: Vec<FlowLocal>,
     pub flow: Vec<FlowFact>,
+    /// Stack frame slots passed to library prototypes expecting pointers to concrete records:
+    /// `(offset from entry sp, record index in Records)`, sorted and non-overlapping.
+    pub frame_records: Vec<(i64, u32)>,
     pub stats: TypeStats,
 }
 
@@ -662,6 +665,7 @@ impl Types {
         self.result_class = None;
         self.flow_locals.clear();
         self.flow.clear();
+        self.frame_records.clear();
         self.stats = TypeStats::default();
     }
 

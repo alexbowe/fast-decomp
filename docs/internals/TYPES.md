@@ -126,7 +126,11 @@ field names.
 
 **Field names** depend on the offset and width only, so that every function's view of one
 structure agrees with every other's, and have one form: `f0x<offset>_<bits>` (`p->f0x20_64`,
-`p->f0x0_32`, `p->f0x2e_8`). Library fields keep their names.
+`p->f0x0_32`, `p->f0x2e_8`). Library fields keep their names. Stack frame addresses passed to
+library prototypes expecting a pointer to a concrete library record (`Types::frame_records`,
+non-conflicting and non-overlapping inside the local frame) are passed to the emitter as
+`Facts::frame_structs` so the stack buffer coalesces into one typed `struct` local with named
+field accesses.
 
 ## 3. The whole-program merge (`unify.rs`)
 

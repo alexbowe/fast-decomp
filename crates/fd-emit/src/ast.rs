@@ -282,10 +282,13 @@ pub struct FrameObject {
     /// Bytes.
     pub size: u32,
     /// Every direct access covers the whole object with one width: it is declared as an integer
-    /// of that width and accessed by name. Otherwise it is a byte array.
+    /// of that width and accessed by name. Otherwise it is a byte array (or a struct when
+    /// `struct_id` is set).
     pub scalar: bool,
     /// Index of the parameter fact that names it (an incoming stack argument).
     pub param: Option<u32>,
+    /// Index into `Facts::structs` when the frame object is declared as a struct variable.
+    pub struct_id: Option<u32>,
 }
 
 /// What an `Undef` leaf asks the oracle.

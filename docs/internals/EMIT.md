@@ -233,7 +233,10 @@ value, zero for bit counts) and are tested against `fd_ir::eval` by compiling th
 3. **`assign_vars`**: one variable per coalescing class or lone variable-like value, in position
    order.
 4. **`build`**: one walk of the region tree writes the statements (section 5); then
-   `finish_vars` decides the declared classes and the frame layout.
+   `finish_vars` decides the declared classes and the frame layout (`Facts::frame_structs`
+   coalesces a stack region typed by a library prototype into one `struct` local when its range
+   is disjoint from stack parameters, private frame ranges, and partially overlapping accesses,
+   printing matching field accesses as `local_30.Field` and address-of as `&local_30`).
 
 ### When a value may be inlined (validity conditions)
 

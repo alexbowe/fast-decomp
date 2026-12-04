@@ -110,6 +110,8 @@ pub(crate) struct FactBuffers {
     /// A project's comments by address and names of frame objects (ranges in `names`).
     comments: Vec<(fd_core::Va, (u32, u32))>,
     frame_names: Vec<(i64, (u32, u32))>,
+    /// Typed stack frame structures: `(offset, index in structs, size in bytes)`, sorted.
+    frame_structs: Vec<(i64, u32, u32)>,
     /// The project's enums this function's values have: their ids, their constants (value,
     /// name range) per enum (range in `enum_values`, flags), the inputs and fields of their types.
     enum_ids: Vec<fd_project::ctype::EnumId>,
@@ -460,6 +462,47 @@ impl FactBuffers {
                 self.fields.push((field.offset, field.bits, name, float, float_name));
             }
             self.structs.push((name, (f0, self.fields.len() as u32 - f0), class, None));
+        }
+        self.frame_structs.clear();
+        if !types.frame_records.is_empty() {
+            let mut by_record: Vec<(u32, u32)> = Vec::new();
+            let mut seen_names: Vec<&str> = Vec::new();
+            for &(offset, rec_id) in &types.frame_records {
+                let Some(rec) = records.get(rec_id) else { continue };
+                if rec.size == 0 {
+                    continue;
+                }
+                let struct_idx = if let Some(&(_, idx)) = by_record.iter().find(|&&(r, _)| r == rec_id) {
+                    idx
+                } else {
+                    let name = self.push_name(|out| struct_name(out, Tag::library(rec_id), Some(rec.name)));
+                    let f0 = self.fields.len() as u32;
+                    seen_names.clear();
+                    for f in records.fields(rec) {
+                        if !matches!(f.bits, 8 | 16 | 32 | 64 | 128)
+                            || f.offset.checked_add(u32::from(f.bits / 8)).is_none_or(|e| e > rec.size)
+                            || !crate::cnames::usable(f.name)
+                            || seen_names.contains(&f.name)
+                        {
+                            continue;
+                        }
+                        if self.fields[f0 as usize..].iter().any(|&(o, b, ..)| o == f.offset && b == f.bits) {
+                            continue;
+                        }
+                        seen_names.push(f.name);
+                        let fname = self.push_name(|out| out.push_str(f.name));
+                        self.fields.push((f.offset, f.bits, fname, false, None));
+                    }
+                    if self.fields.len() as u32 == f0 {
+                        continue;
+                    }
+                    let idx = self.structs.len() as u32;
+                    self.structs.push((name, (f0, self.fields.len() as u32 - f0), None, None));
+                    by_record.push((rec_id, idx));
+                    idx
+                };
+                self.frame_structs.push((offset, struct_idx, rec.size));
+            }
         }
         self.join_classes(classes);
         if let Some(u) = user {
@@ -990,6 +1033,7 @@ impl FactBuffers {
             variadic: self.variadic,
             comments,
             frame_names,
+            frame_structs: &self.frame_structs,
             enums,
             enum_inputs: &self.enum_inputs,
             enum_fields: &self.enum_fields,

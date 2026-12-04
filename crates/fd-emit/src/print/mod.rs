@@ -2,7 +2,7 @@
 //! does. `docs/internals/EMIT.md` describes the dialect.
 
 mod expr;
-mod text;
+pub(crate) mod text;
 
 use fd_core::Va;
 use fd_ir::{Block, Op, RegId, RegSet, SYNTHETIC};
@@ -629,7 +629,14 @@ impl Printer<'_> {
                 continue;
             }
             self.out.push_str(INDENT);
-            if object.scalar {
+            if let Some(struct_id) = object.struct_id
+                && let Some(record) = self.facts.structs.get(struct_id as usize)
+            {
+                self.out.push_str("struct ");
+                self.out.push_str(record.name);
+                self.out.push(' ');
+                self.frame_name(object);
+            } else if object.scalar {
                 self.out.push_str(unsigned_type(object.size * 8));
                 self.out.push(' ');
                 self.frame_name(object);
@@ -1261,6 +1268,10 @@ impl Printer<'_> {
                         let object = *object;
                         self.frame_name(&object);
                         true
+                    }
+                    Some(object) if object.struct_id.is_some() => {
+                        let object = *object;
+                        self.frame_field(&object, (at - object.offset) as u64, bits, true)
                     }
                     _ => false,
                 }

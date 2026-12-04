@@ -199,6 +199,7 @@ pub fn analyze_types(
     arithmetic(func, s);
     drop(t);
     let t = fd_core::phase!("types.fields");
+    frame_records(func, abi, ctx, s, out);
     out.stats.field_rounds = shapes::unify_fields(func, s);
     super::vcalls::virtual_calls(func, abi, s, out);
     shapes::views(func, abi, ctx, s, out);
@@ -518,6 +519,70 @@ fn cast_class(
         [_, Some(_), Some(to), _] => Some(to),
         [_, _, Some(_), Some(to)] => Some(to),
         _ => None,
+    }
+}
+
+/// Stack frame slots whose addresses are passed to library prototypes expecting pointers to
+/// concrete records (`VirtualQuery(p, &mbi, 48)` → `MEMORY_BASIC_INFORMATION` at `mbi`'s offset).
+/// Conflicting or overlapping frame records are dropped so only unambiguous layouts are kept.
+fn frame_records(func: &Function, abi: &AbiDesc, ctx: &TypeContext, s: &TypeScratch, out: &mut Types) {
+    let Some(records) = ctx.records else { return };
+    if s.records.is_empty() {
+        return;
+    }
+    let mut raw: Vec<(i64, u32, u32)> = Vec::new();
+    for &(value, record_id) in &s.records {
+        let Some((base, offset)) = super::vcalls::constant_offset(func, value) else { continue };
+        if func.op(base) != Op::EntryReg || func.inst(base).reg() != abi.sp || offset >= 0 {
+            continue;
+        }
+        let Some(rec) = records.get(record_id) else { continue };
+        if rec.size == 0 || offset.checked_add(i64::from(rec.size)).is_none_or(|end| end > 0) {
+            continue;
+        }
+        let has_scalar = records.fields(rec).iter().any(|f| {
+            matches!(f.bits, 8 | 16 | 32 | 64 | 128)
+                && f.offset.checked_add(u32::from(f.bits / 8)).is_some_and(|end| end <= rec.size)
+        });
+        if has_scalar {
+            raw.push((offset, record_id, rec.size));
+        }
+    }
+    if raw.is_empty() {
+        return;
+    }
+    raw.sort_unstable();
+    raw.dedup();
+    // Drop offsets with conflicting record types.
+    let mut unique: Vec<(i64, u32, u32)> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let mut j = i + 1;
+        while j < raw.len() && raw[j].0 == raw[i].0 {
+            j += 1;
+        }
+        if j - i == 1 {
+            unique.push(raw[i]);
+        }
+        i = j;
+    }
+    // Drop any pair that overlaps on the stack.
+    let mut keep = vec![true; unique.len()];
+    for k in 0..unique.len() {
+        let end = unique[k].0 + i64::from(unique[k].2);
+        for m in k + 1..unique.len() {
+            if unique[m].0 < end {
+                keep[k] = false;
+                keep[m] = false;
+            } else {
+                break;
+            }
+        }
+    }
+    for (entry, ok) in unique.into_iter().zip(keep) {
+        if ok {
+            out.frame_records.push((entry.0, entry.1));
+        }
     }
 }
 

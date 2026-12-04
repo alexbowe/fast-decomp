@@ -156,6 +156,13 @@ pub(crate) fn write_views(
                 });
             }
         }
+        if let Some(rec_id) = view.tag.record()
+            && types.frame_records.iter().any(|&(_, r)| r == rec_id)
+            && let Some(rec) = records.get(rec_id)
+        {
+            size = size.max(rec.size);
+            add_library_fields(&mut s.fields, records, rec);
+        }
         s.fields.sort_unstable_by_key(|f| (f.offset, f.bits));
         s.fields.dedup_by_key(|f| (f.offset, f.bits));
         // A structure the function only passes on (its tag comes from a callee): its fields are
@@ -167,6 +174,50 @@ pub(crate) fn write_views(
             continue;
         }
         write_struct(out, view.tag, records, s, size, "likely: the fields this function accesses");
+    }
+    // Emit definitions for library records used only as typed stack frame structures.
+    let mut emitted_frame: Vec<u32> = Vec::new();
+    for &(_, rec_id) in &types.frame_records {
+        if emitted_frame.contains(&rec_id) || types.views.iter().any(|v| v.tag == Tag::library(rec_id)) {
+            continue;
+        }
+        let Some(rec) = records.get(rec_id) else { continue };
+        if rec.size == 0 {
+            continue;
+        }
+        s.fields.clear();
+        add_library_fields(&mut s.fields, records, rec);
+        if s.fields.is_empty() {
+            continue;
+        }
+        s.fields.sort_unstable_by_key(|f| (f.offset, f.bits));
+        s.fields.dedup_by_key(|f| (f.offset, f.bits));
+        emitted_frame.push(rec_id);
+        write_struct(out, Tag::library(rec_id), records, s, rec.size, "likely: library type");
+    }
+}
+
+/// Appends every valid scalar field of library record `rec` not already present in `fields`.
+fn add_library_fields(fields: &mut Vec<DeclField>, records: &Records, rec: &fd_analysis::types::Record) {
+    for f in records.fields(rec) {
+        if !matches!(f.bits, 8 | 16 | 32 | 64 | 128)
+            || f.offset.checked_add(u32::from(f.bits / 8)).is_none_or(|e| e > rec.size)
+            || !crate::cnames::usable(f.name)
+        {
+            continue;
+        }
+        if fields.iter().any(|e| (e.offset == f.offset && e.bits == f.bits) || e.name == Some(f.name)) {
+            continue;
+        }
+        fields.push(DeclField {
+            offset: f.offset,
+            bits: f.bits,
+            name: Some(f.name),
+            kind: Kind::Unknown,
+            pointee: None,
+            library: None,
+            float: false,
+        });
     }
 }
 

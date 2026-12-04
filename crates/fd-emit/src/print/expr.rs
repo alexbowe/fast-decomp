@@ -441,7 +441,11 @@ impl Printer<'_> {
                 _ => false,
             },
             Expr::FrameAddr(offset) => {
-                !void_only && self.ast.frame_object(offset).is_some_and(|object| !object.scalar)
+                !void_only
+                    && self
+                        .ast
+                        .frame_object(offset)
+                        .is_some_and(|object| !object.scalar && object.struct_id.is_none())
             }
             Expr::Const(imm) => {
                 !void_only
@@ -533,9 +537,10 @@ impl Printer<'_> {
                 self.out.truncate(start);
                 byte
             }
-            Expr::FrameAddr(offset) => {
-                self.ast.frame_object(offset).is_some_and(|object| !object.scalar && object.param.is_none())
-            }
+            Expr::FrameAddr(offset) => self
+                .ast
+                .frame_object(offset)
+                .is_some_and(|object| !object.scalar && object.param.is_none() && object.struct_id.is_none()),
             Expr::Const(imm) => {
                 let names = self.input.names;
                 names.string_literal(Va(imm)).is_some() || names.byte_array(Va(imm))
@@ -1699,6 +1704,10 @@ impl Printer<'_> {
                     }
                     true
                 }
+                Some(object) if object.struct_id.is_some() => {
+                    let object = *object;
+                    self.frame_field(&object, (offset - object.offset) as u64, bits, emit)
+                }
                 _ => false,
             },
             Expr::Var(var) => self.field(var, 0, bits, emit),
@@ -1753,6 +1762,35 @@ impl Printer<'_> {
         float
     }
 
+    /// `frame.field` when `object` is a struct frame object with a field of `bits` bits at `offset`.
+    pub(crate) fn frame_field(
+        &mut self,
+        object: &crate::FrameObject,
+        offset: u64,
+        bits: u32,
+        emit: bool,
+    ) -> bool {
+        let Some(index) = object.struct_id else { return false };
+        let Some(record) = self.input.facts.structs.get(index as usize) else { return false };
+        let found = record.fields.iter().find(|f| u64::from(f.offset) == offset && u32::from(f.bits) == bits);
+        let Some(field) = found else { return false };
+        if !emit {
+            return true;
+        }
+        self.frame_name(object);
+        self.out.push('.');
+        match field.name.filter(|name| text::is_member_path(name)) {
+            Some(name) => self.out.push_str(name),
+            None => {
+                self.out.push_str("f0x");
+                text::hex_digits(self.out, offset);
+                self.out.push('_');
+                text::dec(self.out, u64::from(bits));
+            }
+        }
+        true
+    }
+
     fn field(&mut self, var: crate::VarId, offset: u64, bits: u32, emit: bool) -> bool {
         let VarClass::Pointer(index) = self.ast.vars[var].class else { return false };
         let Some(record) = self.input.facts.structs.get(index as usize) else { return false };
@@ -1801,9 +1839,8 @@ impl Printer<'_> {
             return self.out.push(')');
         };
         let inner = offset - object.offset;
-        if object.scalar && inner != 0 {
-            // Inside a stack parameter (the only scalar object accessed in parts): bytes of its
-            // variable.
+        if (object.scalar || object.struct_id.is_some()) && inner != 0 {
+            // Inside a stack parameter or struct frame object: bytes of its variable.
             let parens = ctx.prec > P_ADD;
             self.open(parens);
             self.out.push_str("(uint8_t *)&");
@@ -1811,7 +1848,7 @@ impl Printer<'_> {
             self.out.push_str(" + ");
             text::dec(self.out, inner as u64);
             self.close(parens);
-        } else if object.scalar {
+        } else if object.scalar || object.struct_id.is_some() {
             let parens = ctx.prec > P_UNARY;
             self.open(parens);
             self.out.push('&');

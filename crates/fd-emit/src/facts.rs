@@ -221,6 +221,9 @@ pub struct Facts<'a> {
     /// Names of frame objects by their offset from the stack pointer at entry, sorted (a
     /// project's names for `local_18`).
     pub frame_names: &'a [(i64, &'a str)],
+    /// Typed stack frame structures by their offset from the stack pointer at entry, sorted:
+    /// `(offset, index in structs, size in bytes)`.
+    pub frame_structs: &'a [(i64, u32, u32)],
     /// Enums whose constants print by name where a value has their type (a project's enum).
     pub enums: &'a [EnumFact<'a>],
     /// Inputs (the register at entry) of an enum's type: (register, index in `enums`), sorted.

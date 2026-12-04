@@ -661,6 +661,7 @@ fn facts_and_names() {
         variadic: false,
         comments: &[],
         frame_names: &[],
+        frame_structs: &[],
         enums: &[],
         enum_inputs: &[],
         enum_fields: &[],
@@ -2349,6 +2350,40 @@ b0:
         call: Inst::from_u32(5),
         args: &call_args,
         results: &[R0],
+/// A stack frame region typed by a library prototype (`Facts::frame_structs`) coalesces into a
+/// single `struct` local, accesses matching fields via `.field`, takes its address via `&local`,
+/// and falls back to byte-offset accesses for non-field offsets. Partially overlapping accesses
+/// reject coalescing rather than violating `check_frame`.
+#[test]
+fn typed_frame_structs_coalesce_and_print_fields() {
+    let ir = r#"func @0x1400 isa=test form=ssa {
+b0:
+  v0:64 = entryreg sp
+  v1:64 = const 48
+  v2:64 = sub v0, v1
+  v3:64 = const 0x401000
+  v4 = call v3 direct=0x401000 [r1=v2, sp=v0] -> {r0}
+  v5:64 = const 24
+  v6:64 = add v2, v5
+  v7:64 = load v6
+  v8:64 = const 32
+  v9:64 = add v2, v8
+  v10:32 = load v9
+  v11:64 = zext v10
+  v12:64 = add v7, v11
+  store v6, v12
+  return [r0=v12, sp=v0]
+}"#;
+    let fields = [
+        FieldFact { offset: 0, bits: 64, name: Some("BaseAddress"), float: false, float_name: None },
+        FieldFact { offset: 24, bits: 64, name: Some("RegionSize"), float: false, float_name: None },
+        FieldFact { offset: 32, bits: 32, name: Some("State"), float: false, float_name: None },
+    ];
+    let structs = [StructFact { name: "MemInfo", pointer: None, fields: &fields, vptrs: &[] }];
+    let calls = [CallFact {
+        call: Inst::from_u32(4),
+        args: &[Inst::from_u32(2)],
+        results: &[],
         likely: false,
         open: false,
         unset: &[],
@@ -2365,4 +2400,22 @@ b0:
     };
     let text = support::emit_with(ir, &facts, &LibNames, EmitOptions::default());
     assert!(text.contains("VirtualAlloc(r1, r2, 8192 /* MEM_RESERVE */, 4 /* PAGE_READWRITE */)"), "{text}");
+        result: Some(ResultFact { regs: &[R0], ty: None, bits: 0, likely: false }),
+        calls: &calls,
+        structs: &structs,
+        frame_structs: &[(-48, 0, 48)],
+        ..Facts::default()
+    };
+    let text = support::emit_with(ir, &facts, &fd_emit::NoNames, EmitOptions::default());
+    assert!(text.contains("struct MemInfo local_30;"), "{text}");
+    assert!(text.contains("sub_401000(&local_30)"), "{text}");
+    assert!(text.contains("local_30.RegionSize"), "{text}");
+    assert!(text.contains("local_30.State"), "{text}");
+    assert!(!text.contains("local_18") && !text.contains("local_10"), "{text}");
+
+    // A frame_structs range that partially overlaps the 8-byte access at -24 (size 28 ends at -20)
+    // must be rejected cleanly so `check_frame` stays satisfied.
+    let overlapping = Facts { frame_structs: &[(-48, 0, 28)], ..facts };
+    let text = support::emit_with(ir, &overlapping, &fd_emit::NoNames, EmitOptions::default());
+    assert!(!text.contains("struct MemInfo"), "{text}");
 }
