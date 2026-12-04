@@ -5,7 +5,7 @@ Quick-start guide to pick up `alexbowe/fast-decomp` development on another machi
 ## 1. Clone & Build
 
 ```sh
-git clone git@github.com:alexbowe/fast-decomp.git -b combined
+git clone git@github.com:alexbowe/fast-decomp.git
 cd fast-decomp
 git remote add upstream git@github.com:DimitriFourny/fast-decomp.git
 git fetch --all
@@ -32,9 +32,9 @@ cargo test --workspace
 
 ## 2. Branch & PR Hygiene
 
-- **`main`**: mirrors `upstream/main` (`DimitriFourny/fast-decomp`). Never commit fork-only docs or experiments to `main`.
-- **`fd/*` branches**: each upstream PR (#3–#10) lives on its own clean branch off `main`. Keep them strictly generic, `rustfmt`-clean, `clippy -D warnings`-clean, with zero CLI surface changes unless explicitly scoped.
-- **`combined`**: integration branch merging all active `fd/*` PRs plus fork-only docs (`docs/ROADMAP.md`, `docs/HANDOFF.md`) and build configs.
+- **`main` (`alexbowe/fast-decomp:main`):** our fork's default integration branch — merges all active `fd/*` PRs plus fork-only README/docs (`docs/ROADMAP.md`, `docs/HANDOFF.md`).
+- **`upstream/main` (`DimitriFourny/fast-decomp:main`):** upstream base. Always branch new upstream PRs off `upstream/main`, never off the fork's `main`.
+- **`fd/*` branches:** each upstream PR (#3–#10) lives on its own clean branch off `upstream/main`. Keep them strictly generic, `rustfmt`-clean, `clippy -D warnings`-clean, with zero CLI surface changes unless explicitly scoped.
 
 Check upstream PR status anytime:
 
@@ -54,7 +54,7 @@ cargo test -p <affected-crates>
 git push origin fd/<branch> --force-with-lease
 ```
 
-Then re-merge updated `fd/*` branches into `combined` and reinstall locally.
+Then merge updated `fd/*` branches into `main`, push `origin main`, and reinstall locally.
 
 ## 3. Immediate Next Tasks (in Priority Order)
 
@@ -67,9 +67,8 @@ See [ROADMAP.md](ROADMAP.md) for full design details and research notes:
    - Adapters for `fast-decomp` (multi-commit comparison), `ghidra`, and `ida` (`--ida /path/to/idat64`).
    - Measure wall time, CPU time, **peak RSS** (Windows Job Objects + Linux cgroups), `--repeat 3` median.
    - Tier 1 ground-truth accuracy + Tier 2 structural quality (`goto`s, `__unknown`, named-call %, semantic identifier %, typed fields, tokens/casts) + opt-in Tier 3 blind LLM A/B judge (default off).
-   - Run on SQLite (ELF & PE) + OpenTTD/Godot (plus DecompileBench/DecBench) to get real `fast-decomp` vs Ghidra vs IDA Pro numbers.
-4. **Update fork `README.md`** with concise speed headline (`200–540× faster than Ghidra on whole-program x86-64 decompilation.`, plus measured IDA multiple once benchmarked).
-5. **Scale & output quality next wave (P3)**:
+   - Run on SQLite (ELF & PE) + OpenTTD/Godot (plus DecompileBench/DecBench) to get real `fast-decomp` vs Ghidra vs IDA Pro numbers, and add the measured IDA Pro multiple to the `README.md` headline.
+4. **Scale & output quality next wave (P3)**:
    - Large-binary scaling (persistent disk cache, demand-first `serve`, peak RSS optimization for 500k+ function binaries).
    - SAILR-style compiler-aware structuring (`fd-structure` / `fd-opt`) + complex/flattened CFG & opaque-predicate simplification.
    - Broader static library signatures (`fd-libid`) and Win32/COM types (`fd-libdata`).

@@ -20,7 +20,7 @@ Prioritized engineering backlog, product positioning, licensing notes, and resea
 
 ## 1. Upstream PRs (Active)
 
-All 8 PRs are branched cleanly off `DimitriFourny/fast-decomp:main` and merged together on `combined`:
+All 8 PRs are branched cleanly off `DimitriFourny/fast-decomp:main` and merged together on `alexbowe/fast-decomp:main`:
 
 | PR | Branch | Summary |
 | --- | --- | --- |

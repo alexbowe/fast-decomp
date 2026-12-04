@@ -1,5 +1,7 @@
 # fast-decomp
 
+**200–540× faster than Ghidra on whole-program x86-64 decompilation.**
+
 fast-decomp is a static decompiler for x86-64 programs, written in Rust. It turns every function
 of a PE or ELF executable into C-like pseudocode, fast enough for whole games (the 137,813
 functions of the Godot editor in 23 seconds on 6 cores), so that an AI agent or a person can
