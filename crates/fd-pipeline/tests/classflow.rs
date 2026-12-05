@@ -329,24 +329,6 @@ fn classes_flow_into_parameters_results_and_fields() {
         let typed = sigs.iter().filter(|s| s.3 != Verdict::Missing || unknowable(&s.0)).count();
         // (Without RTTI the class model has neither `Shape`, whose vtable the linker dropped,
         // nor `Square : Rect`: what meets there has no class.)
-        if rtti && typed != sigs.len() {
-            for name in ["_ZN6HolderC2Ev", "_ZN6HolderC1Ev", "main"] {
-                if let Ok(id) = session.select(Selector::Name(name)) {
-                    let entry = session.functions().find(|f| f.id == id).map_or(0, |f| f.entry.0);
-                    println!(
-                        "=== {name} @ {entry:#x} roles={:?} ===",
-                        index.roles(entry).collect::<Vec<_>>()
-                    );
-                    let mut dis = String::new();
-                    if session.disassemble(id, &mut dis).is_ok() {
-                        println!("{dis}");
-                    }
-                    if let Some(t) = sink.text(id) {
-                        println!("{t}");
-                    }
-                }
-            }
-        }
         assert!(!rtti || typed == sigs.len(), "{sigs:#?}");
         assert!(sigs.iter().filter(|s| unknowable(&s.0)).all(|s| s.3 == Verdict::Missing), "{sigs:#?}");
 

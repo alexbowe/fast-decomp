@@ -363,7 +363,7 @@ fn push_view(
     let mut i = 0;
     while i < group.len() {
         let a = group[i];
-        if a.stride != 0 || !(0..MAX_OFFSET).contains(&a.offset) || a.bits == 128 {
+        if a.stride != 0 || !(0..MAX_OFFSET).contains(&a.offset) || a.bits > 64 {
             i += 1;
             continue;
         }
@@ -524,7 +524,9 @@ pub(super) fn low_u64_const(func: &Function, mut v: Inst) -> Option<u64> {
 fn stored_class(func: &Function, ctx: &TypeContext, group: &[Access]) -> Option<u32> {
     let classes = ctx.classes?;
     let mut best: Option<u32> = None;
-    for a in group.iter().filter(|a| a.write && a.offset == 0 && matches!(a.bits, 64 | 128) && a.stride == 0)
+    for a in group
+        .iter()
+        .filter(|a| a.write && a.offset == 0 && matches!(a.bits, 64 | 128 | 256 | 512) && a.stride == 0)
     {
         let Some(class) = low_u64_const(func, a.value).and_then(|c| classes.vtable_class(c)) else {
             continue;

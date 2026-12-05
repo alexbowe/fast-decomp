@@ -708,9 +708,9 @@ impl<'a> Walker<'a> {
                     | Mnemonic::Vmovapd
                     | Mnemonic::Vmovdqu
                     | Mnemonic::Vmovdqa
-            ) && matches!(ins.memory_size().size(), 8 | 16)
+            ) && matches!(ins.memory_size().size(), 8 | 16 | 32 | 64)
                 && ins.op1_kind() == OpKind::Register
-                && ins.op1_register().is_xmm()
+                && (ins.op1_register().is_xmm() || ins.op1_register().is_ymm() || ins.op1_register().is_zmm())
             {
                 xmm_index(ins.op1_register()).and_then(|x| match state[x] {
                     Val::Table(table) => Some((table, false)),
@@ -759,95 +759,94 @@ impl<'a> Walker<'a> {
         }
         let dst = ins.op0_register();
         if let Some(x) = xmm_index(dst) {
-            let new = if dst.is_xmm() {
-                match (ins.mnemonic(), ins.op_count()) {
-                    (Mnemonic::Movq | Mnemonic::Vmovq, 2) if ins.op1_kind() == OpKind::Register => {
-                        let src = ins.op1_register();
-                        if src.is_gpr64() {
-                            self.value(state, ins, 1)
-                        } else if src.is_xmm() {
-                            xmm_index(src).map_or(Val::Unknown, |s| state[s])
-                        } else {
-                            Val::Unknown
-                        }
+            let is_vec = |r: Register| r.is_xmm() || r.is_ymm() || r.is_zmm();
+            let new = match (ins.mnemonic(), ins.op_count()) {
+                (Mnemonic::Movq | Mnemonic::Vmovq, 2)
+                    if dst.is_xmm() && ins.op1_kind() == OpKind::Register =>
+                {
+                    let src = ins.op1_register();
+                    if src.is_gpr64() {
+                        self.value(state, ins, 1)
+                    } else if src.is_xmm() {
+                        xmm_index(src).map_or(Val::Unknown, |s| state[s])
+                    } else {
+                        Val::Unknown
                     }
-                    (Mnemonic::Movq | Mnemonic::Vmovq, 2)
-                        if ins.op1_kind() == OpKind::Memory && ins.is_ip_rel_memory_operand() =>
-                    {
-                        match self.view.word(ins.ip_rel_memory_address()) {
-                            Some(Word::Slot(t)) => self.table(t).map_or(Val::Addr(t), Val::Table),
-                            _ => Val::Unknown,
-                        }
-                    }
-                    (
-                        Mnemonic::Movups
-                        | Mnemonic::Movaps
-                        | Mnemonic::Movupd
-                        | Mnemonic::Movapd
-                        | Mnemonic::Movdqu
-                        | Mnemonic::Movdqa
-                        | Mnemonic::Vmovups
-                        | Mnemonic::Vmovaps
-                        | Mnemonic::Vmovupd
-                        | Mnemonic::Vmovapd
-                        | Mnemonic::Vmovdqu
-                        | Mnemonic::Vmovdqa,
-                        2,
-                    ) if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() => {
-                        xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
-                    }
-                    (Mnemonic::Movsd, 2)
-                        if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() =>
-                    {
-                        xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
-                    }
-                    (Mnemonic::Vmovsd, 3)
-                        if ins.op2_kind() == OpKind::Register && ins.op2_register().is_xmm() =>
-                    {
-                        xmm_index(ins.op2_register()).map_or(Val::Unknown, |s| state[s])
-                    }
-                    // Low 64 bits of the destination are preserved when packing into the high lane.
-                    (
-                        Mnemonic::Punpcklqdq
-                        | Mnemonic::Unpcklpd
-                        | Mnemonic::Movlhps
-                        | Mnemonic::Movhps
-                        | Mnemonic::Movhpd,
-                        2,
-                    ) => state[x],
-                    (
-                        Mnemonic::Vpunpcklqdq
-                        | Mnemonic::Vunpcklpd
-                        | Mnemonic::Vmovlhps
-                        | Mnemonic::Vmovhps
-                        | Mnemonic::Vmovhpd,
-                        3,
-                    ) if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() => {
-                        xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
-                    }
-                    (Mnemonic::Shufpd, 3) if ins.immediate8() & 1 == 0 => state[x],
-                    (Mnemonic::Vshufpd, 4)
-                        if ins.immediate8() & 1 == 0
-                            && ins.op1_kind() == OpKind::Register
-                            && ins.op1_register().is_xmm() =>
-                    {
-                        xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
-                    }
-                    (Mnemonic::Pinsrq, 3) => match ins.immediate8() & 1 {
-                        0 => self.value(state, ins, 1),
-                        _ => state[x],
-                    },
-                    (Mnemonic::Vpinsrq, 4) => match ins.immediate8() & 1 {
-                        0 => self.value(state, ins, 2),
-                        _ if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() => {
-                            xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
-                        }
-                        _ => Val::Unknown,
-                    },
-                    _ => Val::Unknown,
                 }
-            } else {
-                Val::Unknown
+                (Mnemonic::Movq | Mnemonic::Vmovq, 2)
+                    if dst.is_xmm() && ins.op1_kind() == OpKind::Memory && ins.is_ip_rel_memory_operand() =>
+                {
+                    match self.view.word(ins.ip_rel_memory_address()) {
+                        Some(Word::Slot(t)) => self.table(t).map_or(Val::Addr(t), Val::Table),
+                        _ => Val::Unknown,
+                    }
+                }
+                (
+                    Mnemonic::Movups
+                    | Mnemonic::Movaps
+                    | Mnemonic::Movupd
+                    | Mnemonic::Movapd
+                    | Mnemonic::Movdqu
+                    | Mnemonic::Movdqa
+                    | Mnemonic::Vmovups
+                    | Mnemonic::Vmovaps
+                    | Mnemonic::Vmovupd
+                    | Mnemonic::Vmovapd
+                    | Mnemonic::Vmovdqu
+                    | Mnemonic::Vmovdqa,
+                    2,
+                ) if ins.op1_kind() == OpKind::Register && is_vec(ins.op1_register()) => {
+                    xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                }
+                (Mnemonic::Movsd, 2)
+                    if dst.is_xmm() && ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() =>
+                {
+                    xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                }
+                (Mnemonic::Vmovsd, 3)
+                    if dst.is_xmm() && ins.op2_kind() == OpKind::Register && ins.op2_register().is_xmm() =>
+                {
+                    xmm_index(ins.op2_register()).map_or(Val::Unknown, |s| state[s])
+                }
+                // Low 64 bits of the destination are preserved when packing into the high lane.
+                (
+                    Mnemonic::Punpcklqdq
+                    | Mnemonic::Unpcklpd
+                    | Mnemonic::Movlhps
+                    | Mnemonic::Movhps
+                    | Mnemonic::Movhpd,
+                    2,
+                ) if dst.is_xmm() => state[x],
+                (
+                    Mnemonic::Vpunpcklqdq
+                    | Mnemonic::Vunpcklpd
+                    | Mnemonic::Vmovlhps
+                    | Mnemonic::Vmovhps
+                    | Mnemonic::Vmovhpd,
+                    3,
+                ) if ins.op1_kind() == OpKind::Register && is_vec(ins.op1_register()) => {
+                    xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                }
+                (Mnemonic::Shufpd, 3) if dst.is_xmm() && ins.immediate8() & 1 == 0 => state[x],
+                (Mnemonic::Vshufpd, 4)
+                    if ins.immediate8() & 1 == 0
+                        && ins.op1_kind() == OpKind::Register
+                        && is_vec(ins.op1_register()) =>
+                {
+                    xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                }
+                (Mnemonic::Pinsrq, 3) if dst.is_xmm() => match ins.immediate8() & 1 {
+                    0 => self.value(state, ins, 1),
+                    _ => state[x],
+                },
+                (Mnemonic::Vpinsrq, 4) if dst.is_xmm() => match ins.immediate8() & 1 {
+                    0 => self.value(state, ins, 2),
+                    _ if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() => {
+                        xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                    }
+                    _ => Val::Unknown,
+                },
+                _ => Val::Unknown,
             };
             state[x] = new;
             return;

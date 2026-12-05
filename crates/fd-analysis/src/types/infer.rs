@@ -790,12 +790,12 @@ fn memory(func: &Function, s: &mut TypeScratch) {
             }
             s.mark(func, base, ADDR);
             let bits = func.ty(value).bits();
-            // A 128-bit access is a block copy of several members (`movups`), not a field — except
-            // when its low 64 bits carry a constant vtable pointer (e.g. GCC `-O2` packing a
-            // vtable store with an adjacent zeroed field).
+            // A wide vector access is a block copy of several members (`movups`/`vmovdqu`), not a
+            // field — except when its low 64 bits carry a constant vtable pointer (e.g. GCC `-O2`
+            // packing a vtable store with adjacent zeroed fields into an XMM/YMM store).
             if matches!(bits, 8 | 16 | 32 | 64)
                 || (write
-                    && bits == 128
+                    && matches!(bits, 128 | 256 | 512)
                     && offset == 0
                     && stride == 0
                     && super::shapes::low_u64_const(func, value).is_some())

@@ -269,8 +269,8 @@ pub(super) fn record(
             continue;
         }
         if a.bits != 64 {
-            // Compilers may pack a vtable pointer and adjacent field into one 16-byte XMM store.
-            if a.bits == 128
+            // Compilers may pack a vtable pointer and adjacent fields into a wide XMM/YMM store.
+            if matches!(a.bits, 128 | 256 | 512)
                 && a.write
                 && a.offset == 0
                 && candidate(func, s, Inst::from_u32(a.root)).is_some()
@@ -753,7 +753,7 @@ fn frame_objects(
             let (addr, value) = (func.args(inst)[0], func.args(inst)[1]);
             let Some(o) = frame_offset(addr) else { continue };
             let bits = func.ty(value).bits();
-            let constant = matches!(bits, 64 | 128).then(|| low_u64_const(func, value)).flatten();
+            let constant = matches!(bits, 64 | 128 | 256 | 512).then(|| low_u64_const(func, value)).flatten();
             match constant.and_then(|c| classes.vtable_class(c)) {
                 Some(class) => s.frame_objects.push((o, class)),
                 // (An address of the image: the table of a class the model does not have, an
