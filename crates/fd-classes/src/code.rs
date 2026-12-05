@@ -846,6 +846,27 @@ impl<'a> Walker<'a> {
                     }
                     _ => Val::Unknown,
                 },
+                (
+                    Mnemonic::Vinserti128
+                    | Mnemonic::Vinsertf128
+                    | Mnemonic::Vinserti32x4
+                    | Mnemonic::Vinsertf32x4
+                    | Mnemonic::Vinserti64x2
+                    | Mnemonic::Vinsertf64x2
+                    | Mnemonic::Vinserti32x8
+                    | Mnemonic::Vinsertf32x8
+                    | Mnemonic::Vinserti64x4
+                    | Mnemonic::Vinsertf64x4,
+                    4,
+                ) => match ins.immediate8() {
+                    0 if ins.op2_kind() == OpKind::Register && is_vec(ins.op2_register()) => {
+                        xmm_index(ins.op2_register()).map_or(Val::Unknown, |s| state[s])
+                    }
+                    imm if imm != 0 && ins.op1_kind() == OpKind::Register && is_vec(ins.op1_register()) => {
+                        xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                    }
+                    _ => Val::Unknown,
+                },
                 _ => Val::Unknown,
             };
             state[x] = new;

@@ -481,10 +481,11 @@ fn fits(ctx: &TypeContext, tag: Tag, group: &[Access]) -> bool {
         .all(|a| a.offset >= 0 && a.offset.saturating_add(i64::from(a.bits / 8)) <= i64::from(size))
 }
 
-/// Low 64 bits of a 64- or 128-bit constant (or a zero-extension / concatenation of one), for
-/// recognizing vtable pointers packed into a 16-byte vector store.
+/// Low 64 bits of a 64- to 512-bit constant (or a zero-extension, concatenation, or insertion
+/// whose low 64 bits are constant), for recognizing vtable pointers packed into wide vector
+/// stores.
 pub(super) fn low_u64_const(func: &Function, mut v: Inst) -> Option<u64> {
-    for _ in 0..4 {
+    for _ in 0..8 {
         if let Some(c) = func.const_u64(v) {
             return Some(c);
         }
@@ -495,7 +496,7 @@ pub(super) fn low_u64_const(func: &Function, mut v: Inst) -> Option<u64> {
             Op::ZExt => v = func.args(v)[0],
             Op::Concat => {
                 let args = func.args(v);
-                if func.ty(args[1]).bits() == 64 {
+                if func.ty(args[1]).bits() >= 64 {
                     v = args[1];
                 } else {
                     return None;
@@ -504,13 +505,16 @@ pub(super) fn low_u64_const(func: &Function, mut v: Inst) -> Option<u64> {
             Op::Insert => {
                 let args = func.args(v);
                 let lo = func.inst(v).aux();
-                if lo == 0 && func.ty(args[1]).bits() == 64 {
+                if lo == 0 && func.ty(args[1]).bits() >= 64 {
                     v = args[1];
                 } else if lo >= 64 {
                     v = args[0];
                 } else {
                     return None;
                 }
+            }
+            Op::Extract if func.inst(v).aux() == 0 && func.ty(v).bits() >= 64 => {
+                v = func.args(v)[0];
             }
             _ => return None,
         }
