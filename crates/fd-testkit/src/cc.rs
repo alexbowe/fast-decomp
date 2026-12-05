@@ -84,7 +84,13 @@ fn compile(compiler: &str, file: &str, source: &str, flags: &[&str]) -> Result<P
     if !src.is_file() {
         std::fs::write(&src, source).map_err(CompileError::Io)?;
     }
-    let result = Command::new(compiler).args(flags).arg("-o").arg(&tmp_out).arg(&src).output();
+    let mut cmd = Command::new(compiler);
+    if cfg!(target_os = "linux") {
+        // Distros like Ubuntu 24.04 default to `_FORTIFY_SOURCE=3` at `-O1+`, rewriting
+        // calls like `printf` into `__printf_chk`.
+        cmd.args(["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0"]);
+    }
+    let result = cmd.args(flags).arg("-o").arg(&tmp_out).arg(&src).output();
     let output = result.map_err(CompileError::NoCompiler)?;
     if !output.status.success() {
         let _ = std::fs::remove_file(&tmp_out);

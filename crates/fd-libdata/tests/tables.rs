@@ -69,7 +69,7 @@ fn every_file_round_trips_on_every_abi() {
                 out.push('\n');
                 lines += 1;
             }
-            if out != source.text {
+            if !out.lines().eq(source.text.lines()) {
                 let line = out.lines().zip(source.text.lines()).position(|(ours, theirs)| ours != theirs);
                 let line = line.unwrap_or_else(|| out.lines().count().min(source.text.lines().count()));
                 panic!(

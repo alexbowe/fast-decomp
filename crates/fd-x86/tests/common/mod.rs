@@ -670,8 +670,15 @@ fn canonical_nans(state: &mut CpuState, bits: u32) {
 }
 
 /// Results the CPU leaves undefined and the flags API does not cover: a 16-bit `shld`/`shrd`
-/// by more than 16, and `bswap` of a 16-bit register.
+/// by more than 16, `bswap` of a 16-bit register, and 32-bit-addressed `rep*` string
+/// instructions with `ecx == 0` (Intel clears the upper half of `rcx`, AMD leaves it unchanged).
 pub fn skip_undefined_result(ins: &Instruction, before: &CpuState) -> bool {
+    if (ins.has_rep_prefix() || ins.has_repne_prefix())
+        && (before.gpr[1] as u32) == 0
+        && (0..ins.op_count()).any(|op| matches!(ins.op_kind(op), OpKind::MemorySegESI | OpKind::MemoryESEDI))
+    {
+        return true;
+    }
     match ins.mnemonic() {
         Mnemonic::Shld | Mnemonic::Shrd => {
             let wide = match ins.op0_kind() {

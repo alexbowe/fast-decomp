@@ -232,13 +232,20 @@ pub fn prescan(view: &View<'_>, program: &Program, aps: &[u64]) -> Vec<(FuncId, 
     out
 }
 
-/// The state of the 16 general registers.
-type State = [Val; 16];
+/// The state of the 16 general registers (`0..16`) and the low 64 bits of `xmm0..xmm15` (`16..32`,
+/// for compilers that pack a vtable pointer and a zero field into one 16-byte XMM store).
+type State = [Val; 32];
 
 fn reg_index(reg: Register) -> Option<usize> {
     let full = reg.full_register();
     let n = full.number();
     (full.is_gpr64() && n < 16).then_some(n)
+}
+
+fn xmm_index(reg: Register) -> Option<usize> {
+    let full = reg.full_register();
+    let n = full.number();
+    ((full.is_xmm() || full.is_ymm() || full.is_zmm()) && n < 16).then_some(16 + n)
 }
 
 /// Per-thread buffers of the walk.
@@ -322,7 +329,7 @@ impl<'a> Walker<'a> {
         self.entry_state.clear();
         self.entry_state.resize(n, None);
         let Some(entry) = self.graph.entry_block() else { return false };
-        let mut start = [Val::Unknown; 16];
+        let mut start = [Val::Unknown; 32];
         start[self.conv.arg0] = Val::This(0);
         self.entry_state[entry.index()] = Some(start);
         // Without a loop, one pass in reverse postorder sees every predecessor of a block
@@ -639,11 +646,12 @@ impl<'a> Walker<'a> {
                 if record {
                     self.events.push(Event::Call { site: ins.ip(), number, target, tail: false, arg0, arg1 });
                 }
-                for (r, v) in state.iter_mut().enumerate() {
+                for (r, v) in state[..16].iter_mut().enumerate() {
                     if conv.volatile & (1 << r) != 0 {
                         *v = Val::Unknown;
                     }
                 }
+                state[16..].fill(Val::Unknown);
                 state[0] = Val::New { call: number, offset: 0 };
                 return;
             }
@@ -672,40 +680,66 @@ impl<'a> Walker<'a> {
             }
             _ => {}
         }
-        if record
-            && ins.mnemonic() == Mnemonic::Mov
-            && ins.op0_kind() == OpKind::Memory
-            && ins.memory_size().size() == 8
-        {
+        let stored_table = if record && ins.op0_kind() == OpKind::Memory {
+            if ins.mnemonic() == Mnemonic::Mov && ins.memory_size().size() == 8 {
+                match self.value(state, ins, 1) {
+                    Val::Table(table) => Some((table, ins.op1_kind() != OpKind::Register)),
+                    _ => None,
+                }
+            } else if matches!(
+                ins.mnemonic(),
+                Mnemonic::Movq
+                    | Mnemonic::Vmovq
+                    | Mnemonic::Movups
+                    | Mnemonic::Movaps
+                    | Mnemonic::Movdqu
+                    | Mnemonic::Movdqa
+                    | Mnemonic::Vmovups
+                    | Mnemonic::Vmovaps
+                    | Mnemonic::Vmovdqu
+                    | Mnemonic::Vmovdqa
+            ) && matches!(ins.memory_size().size(), 8 | 16)
+                && ins.op1_kind() == OpKind::Register
+                && ins.op1_register().is_xmm()
+            {
+                xmm_index(ins.op1_register()).and_then(|x| match state[x] {
+                    Val::Table(table) => Some((table, false)),
+                    _ => None,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((table, is_imm)) = stored_table {
             let base = self.address(state, ins);
-            if let Val::Table(table) = self.value(state, ins, 1) {
-                if ins.op1_kind() != OpKind::Register {
-                    self.events.push(Event::Ref { table });
-                }
-                match base {
-                    Val::This(offset) => self.events.push(Event::Store {
-                        base: Base::This,
-                        offset,
-                        table,
-                        block: self.block,
-                        dom_end: 0,
-                    }),
-                    Val::New { call, offset } => self.events.push(Event::Store {
-                        base: Base::New(call),
-                        offset,
-                        table,
-                        block: self.block,
-                        dom_end: 0,
-                    }),
-                    Val::Unknown if self.unknown_base(ins) => self.events.push(Event::Store {
-                        base: Base::Other,
-                        offset: ins.memory_displacement64() as i64 as i32,
-                        table,
-                        block: self.block,
-                        dom_end: 0,
-                    }),
-                    _ => {}
-                }
+            if is_imm {
+                self.events.push(Event::Ref { table });
+            }
+            match base {
+                Val::This(offset) => self.events.push(Event::Store {
+                    base: Base::This,
+                    offset,
+                    table,
+                    block: self.block,
+                    dom_end: 0,
+                }),
+                Val::New { call, offset } => self.events.push(Event::Store {
+                    base: Base::New(call),
+                    offset,
+                    table,
+                    block: self.block,
+                    dom_end: 0,
+                }),
+                Val::Unknown if self.unknown_base(ins) => self.events.push(Event::Store {
+                    base: Base::Other,
+                    offset: ins.memory_displacement64() as i64 as i32,
+                    table,
+                    block: self.block,
+                    dom_end: 0,
+                }),
+                _ => {}
             }
         }
         // Register writes.
@@ -714,6 +748,47 @@ impl<'a> Walker<'a> {
             return;
         }
         let dst = ins.op0_register();
+        if let Some(x) = xmm_index(dst) {
+            let new = if dst.is_xmm() {
+                match (ins.mnemonic(), ins.op_count()) {
+                    (Mnemonic::Movq | Mnemonic::Vmovq, 2) if ins.op1_kind() == OpKind::Register => {
+                        let src = ins.op1_register();
+                        if src.is_gpr64() {
+                            self.value(state, ins, 1)
+                        } else if src.is_xmm() {
+                            xmm_index(src).map_or(Val::Unknown, |s| state[s])
+                        } else {
+                            Val::Unknown
+                        }
+                    }
+                    (
+                        Mnemonic::Movups
+                        | Mnemonic::Movaps
+                        | Mnemonic::Movdqu
+                        | Mnemonic::Movdqa
+                        | Mnemonic::Vmovups
+                        | Mnemonic::Vmovaps
+                        | Mnemonic::Vmovdqu
+                        | Mnemonic::Vmovdqa,
+                        2,
+                    ) if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() => {
+                        xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                    }
+                    // Low 64 bits of the destination are preserved when packing into the high lane.
+                    (Mnemonic::Punpcklqdq | Mnemonic::Movlhps, 2) => state[x],
+                    (Mnemonic::Vpunpcklqdq | Mnemonic::Vmovlhps, 3)
+                        if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() =>
+                    {
+                        xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                    }
+                    _ => Val::Unknown,
+                }
+            } else {
+                Val::Unknown
+            };
+            state[x] = new;
+            return;
+        }
         let Some(d) = reg_index(dst) else {
             self.clobber_written(ins, state);
             return;

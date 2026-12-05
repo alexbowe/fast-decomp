@@ -304,6 +304,13 @@ pub(super) fn solve(ins: &Instruction, layout: &Layout, rng: &mut Rng) -> Result
             let frame = pick_target(rng, layout, 8) & !7;
             out.gpr(Register::RBP, u64::MAX, frame)?;
         }
+        // AMD `clzero` zeroes the 64-byte cache line addressed by rAX (or eAX with 0x67).
+        Mnemonic::Clzero => {
+            let mask = if ins.op0_register() == Register::EAX { u64::from(u32::MAX) } else { u64::MAX };
+            let target = pick_target(rng, layout, 64) & !63;
+            out.targets.push(target);
+            out.gpr(Register::RAX, mask, target)?;
+        }
         _ => {}
     }
     if ins.has_rep_prefix() || ins.has_repne_prefix() {

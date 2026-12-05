@@ -11,7 +11,7 @@ use fd_core::Va;
 use fd_ir::{AbiDesc, Function, Inst, Op};
 
 use super::infer::{FRAME, TypeScratch, call_def, decide, entry_reg, is_const};
-use super::shapes::ClassSource;
+use super::shapes::{ClassSource, low_u64_const};
 use super::vcalls::constant_offset;
 use super::{FlowFact, FlowKind, FlowLocal, Kind, TypeContext, Types};
 use crate::interface::{CalleeKind, Interface, Loc, ParamShape, ResultKind};
@@ -265,7 +265,19 @@ pub(super) fn record(
     fs.vtables.clear();
     for i in 0..s.accesses.len() {
         let a = s.accesses[i];
-        if a.stride != 0 || a.bits != 64 || !(0..MAX_OFFSET).contains(&a.offset) {
+        if a.stride != 0 || !(0..MAX_OFFSET).contains(&a.offset) {
+            continue;
+        }
+        if a.bits != 64 {
+            // Compilers may pack a vtable pointer and adjacent field into one 16-byte XMM store.
+            if a.bits == 128
+                && a.write
+                && a.offset == 0
+                && candidate(func, s, Inst::from_u32(a.root)).is_some()
+                && let Some(class) = low_u64_const(func, a.value).and_then(|c| classes.vtable_class(c))
+            {
+                fs.vtables.push((a.base, class));
+            }
             continue;
         }
         let base = Inst::from_u32(a.root);

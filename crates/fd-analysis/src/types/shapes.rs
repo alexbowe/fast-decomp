@@ -481,14 +481,43 @@ fn fits(ctx: &TypeContext, tag: Tag, group: &[Access]) -> bool {
         .all(|a| a.offset >= 0 && a.offset.saturating_add(i64::from(a.bits / 8)) <= i64::from(size))
 }
 
+/// Low 64 bits of a 64- or 128-bit constant (or a zero-extension / concatenation of one), for
+/// recognizing vtable pointers packed into a 16-byte vector store.
+pub(super) fn low_u64_const(func: &Function, mut v: Inst) -> Option<u64> {
+    for _ in 0..4 {
+        if let Some(c) = func.const_u64(v) {
+            return Some(c);
+        }
+        if let Some(c) = func.const_value(v) {
+            return Some(c.low_u64());
+        }
+        match func.op(v) {
+            Op::ZExt => v = func.args(v)[0],
+            Op::Concat => {
+                let args = func.args(v);
+                if func.ty(args[1]).bits() == 64 {
+                    v = args[1];
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// The class of an object whose vtable pointer (offset 0) the function stores a constant
 /// vtable address into: the most derived of the classes stored (a constructor stores its
 /// bases' tables first, a destructor last); none when they are unrelated.
 fn stored_class(func: &Function, ctx: &TypeContext, group: &[Access]) -> Option<u32> {
     let classes = ctx.classes?;
     let mut best: Option<u32> = None;
-    for a in group.iter().filter(|a| a.write && a.offset == 0 && a.bits == 64 && a.stride == 0) {
-        let Some(class) = func.const_u64(a.value).and_then(|c| classes.vtable_class(c)) else { continue };
+    for a in group.iter().filter(|a| a.write && a.offset == 0 && matches!(a.bits, 64 | 128) && a.stride == 0)
+    {
+        let Some(class) = low_u64_const(func, a.value).and_then(|c| classes.vtable_class(c)) else {
+            continue;
+        };
         best = match best {
             None => Some(class),
             Some(b) if classes.derives(class, b) => Some(class),

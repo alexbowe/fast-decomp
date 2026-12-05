@@ -168,15 +168,15 @@ fn sweep(
                 stats.stepped += 1;
                 let (before, after) = (scenario.state.rflags, end.rflags);
                 let what = || format!("{instance} (variant {variant}): flags {before:#x} -> {after:#x}");
+                let undefined = undefined_after(ins, &scenario.state);
                 assert_eq!(
-                    (before ^ after) & flag::ALL & !flags.modified(),
+                    (before ^ after) & flag::ALL & !(flags.modified() | undefined),
                     0,
                     "flag outside the modified set: {}",
                     what()
                 );
                 assert_eq!(after & flags.cleared, 0, "cleared flag is set: {}", what());
                 assert_eq!(!after & flags.set, 0, "set flag is clear: {}", what());
-                let undefined = undefined_after(ins, &scenario.state);
                 if is_shift_family(ins.mnemonic()) {
                     let count = masked_count(ins, &scenario.state);
                     let bits = match ins.op0_kind() {

@@ -757,11 +757,14 @@ fn system_calls_are_blocked() {
         s.gpr[gpr::RBP] = layout().rsp();
         let out = runner.run(&s, &mem).unwrap();
         let Outcome::Fault { fault, .. } = out else { panic!("{text}: {out:?}") };
-        assert_eq!(fault.signal, Signal::Sys, "{text}");
+        // `sysenter` in 64-bit long mode raises `#UD` (`Signal::Ill`) on AMD CPUs and
+        // `Signal::Sys` under seccomp on Intel CPUs.
+        let allowed = |sig| sig == Signal::Sys || (text == "sysenter" && sig == Signal::Ill);
+        assert!(allowed(fault.signal), "{text}: got {:?}", fault.signal);
         // exit_group through the 32-bit table as well.
         s.gpr[gpr::RAX] = 1;
         s.gpr[gpr::RBX] = 77;
-        assert_eq!(runner.run(&s, &mem).unwrap().fault().map(|f| f.signal), Some(Signal::Sys), "{text}");
+        assert!(runner.run(&s, &mem).unwrap().fault().is_some_and(|f| allowed(f.signal)), "{text}");
     }
     // Jumping to the harness's own syscall instruction only moves RIP: a single step never
     // executes it.
@@ -772,10 +775,10 @@ fn system_calls_are_blocked() {
     // Starting inside the harness page is refused: it is the one place the filter lets through.
     s.rip = fd_testkit::mem::HARNESS_PAGE;
     assert!(matches!(runner.run(&s, &mem), Err(Error::BadState(_))));
-    // sysenter with an unreadable EBP fails before the filter is even consulted.
+    // sysenter with an unreadable EBP fails before the filter is even consulted (or raises #UD on AMD).
     let (s, mem) = case(&[0x0F, 0x34], "sysenter");
     let signal = runner.run(&s, &mem).unwrap().fault().map(|f| f.signal);
-    assert!(matches!(signal, Some(Signal::Segv | Signal::Sys)), "{signal:?}");
+    assert!(matches!(signal, Some(Signal::Segv | Signal::Sys | Signal::Ill)), "{signal:?}");
     // The same child is still in use and still works.
     assert_eq!(runner.spawn_count(), 1);
     let (s, mem) = case(&[0x90], "nop");
@@ -990,9 +993,10 @@ fn regions_can_change_between_runs() {
         s.gpr[gpr::RBX] = base + 0xFF8;
         let (end, _) = step(&mut runner, &s, &mem);
         assert_eq!(end.gpr[gpr::RAX], i as u64 + 100);
-        // The previous layout is gone.
+        // The previous layout is gone (ignore the immutable kernel `[vsyscall]` mapping).
         let maps = runner.child_maps().unwrap();
-        assert_eq!(maps.lines().count(), 3, "{maps}");
+        let user_maps = maps.lines().filter(|l| !l.contains("[vsyscall]")).count();
+        assert_eq!(user_maps, 3, "{maps}");
     }
     // A writable + executable region may modify the instruction that follows.
     let mut mem = Memory::new();
@@ -1016,7 +1020,8 @@ fn the_child_can_reach_nothing_but_the_regions() {
     let (s, mem) = case(&[0x90], "nop");
     runner.run(&s, &mem).unwrap();
     let maps = runner.child_maps().unwrap();
-    let ranges: Vec<&str> = maps.lines().filter_map(|l| l.split(' ').next()).collect();
+    let ranges: Vec<&str> =
+        maps.lines().filter(|l| !l.contains("[vsyscall]")).filter_map(|l| l.split(' ').next()).collect();
     assert_eq!(
         ranges,
         ["10000000-10001000", "20000000-20004000", "30000000-30002000", "600000000000-600000001000"],
