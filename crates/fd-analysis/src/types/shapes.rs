@@ -363,7 +363,7 @@ fn push_view(
     let mut i = 0;
     while i < group.len() {
         let a = group[i];
-        if a.stride != 0 || !(0..MAX_OFFSET).contains(&a.offset) {
+        if a.stride != 0 || !(0..MAX_OFFSET).contains(&a.offset) || a.bits == 128 {
             i += 1;
             continue;
         }
@@ -497,6 +497,17 @@ pub(super) fn low_u64_const(func: &Function, mut v: Inst) -> Option<u64> {
                 let args = func.args(v);
                 if func.ty(args[1]).bits() == 64 {
                     v = args[1];
+                } else {
+                    return None;
+                }
+            }
+            Op::Insert => {
+                let args = func.args(v);
+                let lo = func.inst(v).aux();
+                if lo == 0 && func.ty(args[1]).bits() == 64 {
+                    v = args[1];
+                } else if lo >= 64 {
+                    v = args[0];
                 } else {
                     return None;
                 }

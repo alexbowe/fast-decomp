@@ -761,6 +761,14 @@ impl<'a> Walker<'a> {
                             Val::Unknown
                         }
                     }
+                    (Mnemonic::Movq | Mnemonic::Vmovq, 2)
+                        if ins.op1_kind() == OpKind::Memory && ins.is_ip_rel_memory_operand() =>
+                    {
+                        match self.view.word(ins.ip_rel_memory_address()) {
+                            Some(Word::Slot(t)) => self.table(t).map_or(Val::Addr(t), Val::Table),
+                            _ => Val::Unknown,
+                        }
+                    }
                     (
                         Mnemonic::Movups
                         | Mnemonic::Movaps
@@ -781,6 +789,17 @@ impl<'a> Walker<'a> {
                     {
                         xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
                     }
+                    (Mnemonic::Pinsrq, 3) => match ins.immediate8() & 1 {
+                        0 => self.value(state, ins, 1),
+                        _ => state[x],
+                    },
+                    (Mnemonic::Vpinsrq, 4) => match ins.immediate8() & 1 {
+                        0 => self.value(state, ins, 2),
+                        _ if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() => {
+                            xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                        }
+                        _ => Val::Unknown,
+                    },
                     _ => Val::Unknown,
                 }
             } else {

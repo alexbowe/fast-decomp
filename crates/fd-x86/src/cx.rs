@@ -781,6 +781,9 @@ fn special_state(ins: &Instruction) -> (UnknownReason, RegSet, RegSet, MemEffect
         M::Emms | M::Femms => {
             return (UnknownReason::Unlifted, none, RegSet::from_regs(&[FPSW, FPTW]), MemEffect::None);
         }
+        M::Clzero => {
+            return (UnknownReason::Unlifted, none, none, MemEffect::ReadWrite);
+        }
         _ => {}
     }
     let reason = if ins.is_privileged() { UnknownReason::Privileged } else { UnknownReason::Unlifted };

@@ -200,8 +200,8 @@ fn stored_vptr(func: &Function, sp: RegId, vptr: Inst, object: Inst, offset: i64
                 let bytes = i64::from(func.ty(value).bits() / 8);
                 match constant_offset(func, addr) {
                     Some((base, at)) if base == object => {
-                        if at == offset && bytes == 8 {
-                            return func.const_u64(value).filter(|&c| c != 0);
+                        if at == offset && matches!(bytes, 8 | 16) {
+                            return super::shapes::low_u64_const(func, value).filter(|&c| c != 0);
                         }
                         // Disjoint bytes of the same object.
                         if at.saturating_add(bytes) <= offset || at >= offset.saturating_add(8) {

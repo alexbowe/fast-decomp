@@ -752,7 +752,8 @@ fn frame_objects(
             }
             let (addr, value) = (func.args(inst)[0], func.args(inst)[1]);
             let Some(o) = frame_offset(addr) else { continue };
-            let constant = func.const_u64(value).filter(|_| func.ty(value).bits() == 64);
+            let bits = func.ty(value).bits();
+            let constant = matches!(bits, 64 | 128).then(|| low_u64_const(func, value)).flatten();
             match constant.and_then(|c| classes.vtable_class(c)) {
                 Some(class) => s.frame_objects.push((o, class)),
                 // (An address of the image: the table of a class the model does not have, an
