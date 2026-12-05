@@ -55,7 +55,7 @@ pub fn build_elf(name: &str, flags: &[&str]) -> PathBuf {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("elf-{name}"));
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let output = Command::new(&cc)
-        .args(["-O1", "-g0", "-fexceptions", "-o"])
+        .args(["-O1", "-g0", "-fexceptions", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0", "-o"])
         .arg(&out)
         .arg(fixtures().join("elf.c"))
         .args(flags)

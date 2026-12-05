@@ -45,7 +45,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Build release binary
         run: cargo build --release -p fd-cli
       - name: Check --no-default-features

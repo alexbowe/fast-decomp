@@ -319,7 +319,7 @@ impl Library {
         let mut at = 0;
         while let Some(rest) = text.get(at..).filter(|rest| !rest.is_empty()) {
             let end = rest.find('\n').unwrap_or(rest.len());
-            let line = rest.get(..end).unwrap_or("");
+            let line = rest.get(..end).unwrap_or("").trim_end_matches('\r');
             let line_start = at;
             at += (end + 1).min(rest.len());
             if let Some(directive) = line.strip_prefix('!') {

@@ -351,7 +351,7 @@ impl<'c> Reader<'c> {
         let end = rest.find('\n').unwrap_or(rest.len());
         self.at += (end + 1).min(rest.len());
         self.line += 1;
-        rest.get(..end)
+        rest.get(..end).map(|line| line.trim_end_matches('\r'))
     }
 
     /// Skips the rows of the current section: the next item is the next directive.

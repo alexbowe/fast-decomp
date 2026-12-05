@@ -536,3 +536,15 @@ fn hostile_names_do_not_panic() {
         }
     }
 }
+
+#[test]
+fn crlf_sources_parse_identically_to_lf() {
+    let text = "!fd-libdata 1\r\n!headers processthreadsapi.h synchapi.h\r\n!family kernel32 win64 dll\r\nExitThread|v|dwExitCode:m|n|0\r\nSleep|v|dwMilliseconds:m||1\r\n!noreturn kernel32\r\nExitProcess\r\n";
+    let library = Library::build(Abi::Win64, &[fd_libdata::Source { path: "crlf.txt", text }]);
+    let errors = library.validate();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(library.is_noreturn("ExitThread", Some("kernel32.dll")));
+    assert!(library.is_noreturn("ExitProcess", Some("kernel32.dll")));
+    assert!(!library.is_noreturn("Sleep", Some("kernel32.dll")));
+    assert!(library.lookup("ExitThread", Some("kernel32.dll")).is_some());
+}

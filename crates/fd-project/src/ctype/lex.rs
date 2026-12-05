@@ -84,11 +84,19 @@ pub fn lex(text: &str) -> Result<Vec<Token<'_>>, (Loc, String)> {
                 let start = at;
                 // A directive runs to the end of the line, continued by a final backslash.
                 while at < bytes.len() && bytes[at] != b'\n' {
-                    if bytes[at] == b'\\' && bytes.get(at + 1) == Some(&b'\n') {
-                        at += 2;
-                        line += 1;
-                        line_start = at;
-                        continue;
+                    if bytes[at] == b'\\' {
+                        if bytes.get(at + 1) == Some(&b'\n') {
+                            at += 2;
+                            line += 1;
+                            line_start = at;
+                            continue;
+                        }
+                        if bytes.get(at + 1) == Some(&b'\r') && bytes.get(at + 2) == Some(&b'\n') {
+                            at += 3;
+                            line += 1;
+                            line_start = at;
+                            continue;
+                        }
                     }
                     at += 1;
                 }

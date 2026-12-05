@@ -184,14 +184,14 @@ def main() -> None:
     for binary in binaries:
         run([str(instrumented), "bench", str(binary), "--no-debug"], env=train_env)
 
-    raw_files = sorted(pgo_dir.glob("*.profraw"))
+    raw_files = sorted(pgo_dir.glob("fd-*.profraw"))
     if not raw_files:
-        sys.exit(f"error: no .profraw files produced in {pgo_dir}")
+        sys.exit(f"error: no fd-*.profraw files produced in {pgo_dir}")
 
     # 3. Merge profile data.
     run([str(profdata), "merge", "-o", str(merged), *[str(f) for f in raw_files]])
     if not args.keep_pgo_data:
-        for f in raw_files:
+        for f in pgo_dir.glob("*.profraw"):
             f.unlink()
 
     # 4. Build final PGO-optimized binary.
