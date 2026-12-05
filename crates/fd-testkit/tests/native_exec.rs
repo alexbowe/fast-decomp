@@ -381,8 +381,10 @@ fn push_pop_call_ret_move_rsp_and_rip() {
     assert_eq!((end.rip, end.gpr[gpr::RSP]), (0x7000_1234, rsp + 8 + 0x10));
 
     // A return to a non-canonical address is a general protection fault on the ret (Intel).
+    // Bit 56 set with bits 57..63 clear is non-canonical on both 4-level (48-bit) and 5-level
+    // (LA57, 57-bit) paging CPUs.
     let (s, mut mem) = case(&[0xC3], "ret");
-    assert!(mem.write(rsp, &0x8000_0000_0000u64.to_le_bytes()));
+    assert!(mem.write(rsp, &0x0100_0000_0000_0000u64.to_le_bytes()));
     let f = expect_fault(&mut runner, &s, &mem);
     assert_eq!(f, Fault { signal: Signal::Segv, code: SI_KERNEL, addr: None });
 }
@@ -674,8 +676,8 @@ fn page_faults_report_the_address() {
     s.gpr[gpr::RBX] = l.data + l.data_len - 4;
     let f = expect_fault(&mut runner, &s, &mem);
     assert_eq!(f.addr, Some(l.data + l.data_len));
-    // Non-canonical: #GP, no address.
-    s.gpr[gpr::RBX] = 0x0001_0000_0000_0000;
+    // Non-canonical on both 4-level (48-bit) and 5-level (LA57, 57-bit) paging: #GP, no address.
+    s.gpr[gpr::RBX] = 0x0100_0000_0000_0000;
     let f = expect_fault(&mut runner, &s, &mem);
     assert_eq!(f, Fault { signal: Signal::Segv, code: SI_KERNEL, addr: None });
     // Address zero and the kernel half are unmapped too.
