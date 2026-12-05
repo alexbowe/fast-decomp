@@ -128,6 +128,7 @@ Cdqe
 Clc
 Cld
 Clflush_m8
+Clflushopt_m8
 Cmc
 Cmova_r16_rm16
 Cmova_r32_rm32
@@ -605,10 +606,17 @@ Popcnt_r16_rm16
 Popcnt_r32_rm32
 Popcnt_r64_rm64
 Por_xmm_xmmm128
+Prefetch_m8
 Prefetchnta_m8
+Prefetchreserved3_m8
+Prefetchreserved4_m8
+Prefetchreserved5_m8
+Prefetchreserved6_m8
+Prefetchreserved7_m8
 Prefetcht0_m8
 Prefetcht1_m8
 Prefetcht2_m8
+Prefetchw_m8
 Psadbw_xmm_xmmm128
 Pshufb_xmm_xmmm128
 Pshufd_xmm_xmmm128_imm8

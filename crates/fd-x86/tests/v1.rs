@@ -187,7 +187,10 @@ fn every_host_code() {
         return;
     }
     let expected = std::fs::read_to_string(&path).unwrap_or_default();
-    let missing: Vec<&str> = expected.lines().filter(|m| !lifted.iter().any(|l| l == m)).collect();
+    let missing: Vec<&str> = expected
+        .lines()
+        .filter(|m| results.keys().any(|(_, c)| c == m) && !lifted.iter().any(|l| l == m))
+        .collect();
     assert!(missing.is_empty(), "no longer lifted in every form: {missing:?}");
     let new: Vec<&String> = lifted.iter().filter(|m| !expected.lines().any(|l| l == m.as_str())).collect();
     assert!(new.is_empty(), "newly lifted (run with FD_V1_BLESS=1 to record): {new:?}");

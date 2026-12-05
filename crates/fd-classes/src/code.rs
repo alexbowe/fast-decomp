@@ -690,12 +690,22 @@ impl<'a> Walker<'a> {
                 ins.mnemonic(),
                 Mnemonic::Movq
                     | Mnemonic::Vmovq
+                    | Mnemonic::Movsd
+                    | Mnemonic::Vmovsd
+                    | Mnemonic::Movlps
+                    | Mnemonic::Movlpd
+                    | Mnemonic::Vmovlps
+                    | Mnemonic::Vmovlpd
                     | Mnemonic::Movups
                     | Mnemonic::Movaps
+                    | Mnemonic::Movupd
+                    | Mnemonic::Movapd
                     | Mnemonic::Movdqu
                     | Mnemonic::Movdqa
                     | Mnemonic::Vmovups
                     | Mnemonic::Vmovaps
+                    | Mnemonic::Vmovupd
+                    | Mnemonic::Vmovapd
                     | Mnemonic::Vmovdqu
                     | Mnemonic::Vmovdqa
             ) && matches!(ins.memory_size().size(), 8 | 16)
@@ -772,20 +782,54 @@ impl<'a> Walker<'a> {
                     (
                         Mnemonic::Movups
                         | Mnemonic::Movaps
+                        | Mnemonic::Movupd
+                        | Mnemonic::Movapd
                         | Mnemonic::Movdqu
                         | Mnemonic::Movdqa
                         | Mnemonic::Vmovups
                         | Mnemonic::Vmovaps
+                        | Mnemonic::Vmovupd
+                        | Mnemonic::Vmovapd
                         | Mnemonic::Vmovdqu
                         | Mnemonic::Vmovdqa,
                         2,
                     ) if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() => {
                         xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
                     }
-                    // Low 64 bits of the destination are preserved when packing into the high lane.
-                    (Mnemonic::Punpcklqdq | Mnemonic::Movlhps, 2) => state[x],
-                    (Mnemonic::Vpunpcklqdq | Mnemonic::Vmovlhps, 3)
+                    (Mnemonic::Movsd, 2)
                         if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() =>
+                    {
+                        xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                    }
+                    (Mnemonic::Vmovsd, 3)
+                        if ins.op2_kind() == OpKind::Register && ins.op2_register().is_xmm() =>
+                    {
+                        xmm_index(ins.op2_register()).map_or(Val::Unknown, |s| state[s])
+                    }
+                    // Low 64 bits of the destination are preserved when packing into the high lane.
+                    (
+                        Mnemonic::Punpcklqdq
+                        | Mnemonic::Unpcklpd
+                        | Mnemonic::Movlhps
+                        | Mnemonic::Movhps
+                        | Mnemonic::Movhpd,
+                        2,
+                    ) => state[x],
+                    (
+                        Mnemonic::Vpunpcklqdq
+                        | Mnemonic::Vunpcklpd
+                        | Mnemonic::Vmovlhps
+                        | Mnemonic::Vmovhps
+                        | Mnemonic::Vmovhpd,
+                        3,
+                    ) if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() => {
+                        xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
+                    }
+                    (Mnemonic::Shufpd, 3) if ins.immediate8() & 1 == 0 => state[x],
+                    (Mnemonic::Vshufpd, 4)
+                        if ins.immediate8() & 1 == 0
+                            && ins.op1_kind() == OpKind::Register
+                            && ins.op1_register().is_xmm() =>
                     {
                         xmm_index(ins.op1_register()).map_or(Val::Unknown, |s| state[s])
                     }
