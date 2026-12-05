@@ -523,11 +523,15 @@ pub(super) fn low_u64_const(func: &Function, mut v: Inst) -> Option<u64> {
 }
 
 /// The class of an object whose vtable pointer (offset 0) the function stores a constant
-/// vtable address into: the most derived of the classes stored (a constructor stores its
-/// bases' tables first, a destructor last); none when they are unrelated.
+/// vtable address into: per object value (`a.base`), the most derived of the classes stored
+/// (a constructor stores its bases' tables first, a destructor last); across distinct object
+/// values merged into the same equivalence class (e.g. a phi of `new Square` and `new Rect`),
+/// their base when one derives from the other, or none so the whole-program flow computes their
+/// common base.
 fn stored_class(func: &Function, ctx: &TypeContext, group: &[Access]) -> Option<u32> {
     let classes = ctx.classes?;
-    let mut best: Option<u32> = None;
+    let mut per_base: [(Inst, Option<u32>); 8] = [(Inst::from_u32(0), None); 8];
+    let mut n_bases = 0usize;
     for a in group
         .iter()
         .filter(|a| a.write && a.offset == 0 && matches!(a.bits, 64 | 128 | 256 | 512) && a.stride == 0)
@@ -535,14 +539,30 @@ fn stored_class(func: &Function, ctx: &TypeContext, group: &[Access]) -> Option<
         let Some(class) = low_u64_const(func, a.value).and_then(|c| classes.vtable_class(c)) else {
             continue;
         };
-        best = match best {
+        if let Some(entry) = per_base[..n_bases].iter_mut().find(|(b, _)| *b == a.base) {
+            entry.1 = match entry.1 {
+                Some(b) if classes.derives(class, b) => Some(class),
+                Some(b) if classes.derives(b, class) => Some(b),
+                _ => None,
+            };
+        } else if n_bases < per_base.len() {
+            per_base[n_bases] = (a.base, Some(class));
+            n_bases += 1;
+        } else {
+            return None;
+        }
+    }
+    let mut joined: Option<u32> = None;
+    for &(_, class) in &per_base[..n_bases] {
+        let class = class?;
+        joined = match joined {
             None => Some(class),
-            Some(b) if classes.derives(class, b) => Some(class),
-            Some(b) if classes.derives(b, class) => Some(b),
+            Some(b) if classes.derives(class, b) => Some(b),
+            Some(b) if classes.derives(b, class) => Some(class),
             Some(_) => return None,
         };
     }
-    best
+    joined
 }
 
 /// `value` is a non-zero constant that the instruction it comes from materialises as an address
