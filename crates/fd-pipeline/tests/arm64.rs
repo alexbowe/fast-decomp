@@ -594,7 +594,10 @@ int main(int argc, char **argv) {
     let text = sink.concatenated();
     assert!(text.contains("sum_range"), "missing sum_range:\n{text}");
     assert!(text.contains("strlen("), "missing strlen PLT call:\n{text}");
-    assert!(text.contains("printf("), "missing printf PLT call:\n{text}");
+    assert!(
+        text.contains("printf(") || text.contains("__printf_chk("),
+        "missing printf/__printf_chk PLT call:\n{text}"
+    );
     assert!(text.contains("abort();"), "missing noreturn abort PLT call:\n{text}");
 
     let _ = std::fs::remove_dir_all(&tmp);
