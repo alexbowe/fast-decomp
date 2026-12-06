@@ -1681,6 +1681,32 @@ impl Printer<'_> {
             text::dec(self.out, u64::from(bits / 8));
             return self.out.push(')');
         }
+        // Scaled-index array access: `base[idx]` (when `base` is already a `uint8_t` array/ptr)
+        // or `((T *)base)[idx]` for scaled 16/32/64-bit indexing (`base + idx * stride` / `<< shift`)
+        // instead of `*(T *)((void *)base + idx * sizeof(T))`.
+        if matches!(bits, 8 | 16 | 32 | 64)
+            && let Some((base, index)) = self.array_index(addr, u64::from(bits / 8))
+        {
+            if bits == 8 {
+                if !matches!(want, Want::S) && self.is_direct_u8_subscriptable(base) {
+                    self.natural(base, Ctx::UNARY);
+                    self.out.push('[');
+                    self.array_index_expr(index);
+                    self.out.push(']');
+                    return;
+                }
+            } else {
+                self.out.push_str("((");
+                self.out.push_str(memory_type(bits, want));
+                self.out.push_str(" *)");
+                self.pointer(base);
+                self.out.push(')');
+                self.out.push('[');
+                self.array_index_expr(index);
+                self.out.push(']');
+                return;
+            }
+        }
         let parens = ctx.prec > P_UNARY;
         self.open(parens);
         self.out.push_str("*(");
@@ -1688,6 +1714,90 @@ impl Printer<'_> {
         self.out.push_str(" *)");
         self.pointer(addr);
         self.close(parens);
+    }
+
+    /// Recognises `base + idx * stride` (or `base + (idx << log2(stride))`, or `base + idx` for
+    /// `stride == 1`) where `base` is a pointer and `idx` is not a plain constant offset.
+    fn array_index(&self, addr: ExprId, stride: u64) -> Option<(ExprId, ExprId)> {
+        let ast = self.ast;
+        let ptr_bits = u32::from(self.input.func.isa().ptr_bits);
+        let Expr::Op { op: Op::Add, sub, args, .. } = ast.expr(addr) else { return None };
+        if !sub.lane().is_scalar() || ast.ty(addr).bits() != ptr_bits {
+            return None;
+        }
+        let (base, offset) = match (self.repr(args[0]) == Repr::P, self.repr(args[1]) == Repr::P) {
+            (true, false) => (args[0], args[1]),
+            (false, true) => (args[1], args[0]),
+            _ => return None,
+        };
+        if matches!(ast.expr(offset), Expr::Const(_)) {
+            return None;
+        }
+        if stride == 1 {
+            return Some((base, offset));
+        }
+        let shift = u64::from(stride.trailing_zeros());
+        match ast.expr(offset) {
+            Expr::Op { op: Op::Mul, sub, args: [x, y, _], .. } if sub.lane().is_scalar() => {
+                if matches!(ast.expr(y), Expr::Const(c) if c == stride) {
+                    Some((base, x))
+                } else if matches!(ast.expr(x), Expr::Const(c) if c == stride) {
+                    Some((base, y))
+                } else {
+                    None
+                }
+            }
+            Expr::Op { op: Op::Shl, sub, args: [x, y, _], .. }
+                if sub.lane().is_scalar() && matches!(ast.expr(y), Expr::Const(s) if s == shift) =>
+            {
+                Some((base, x))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `base` can be subscripted directly as `base[idx]` to yield a `uint8_t` lvalue
+    /// without any cast (a `uint8_t *` variable or a non-scalar, non-struct frame byte array at
+    /// offset 0).
+    fn is_direct_u8_subscriptable(&mut self, base: ExprId) -> bool {
+        match self.ast.expr(base) {
+            Expr::Var(var) => {
+                let start = self.out.len();
+                let declared = self.ast.vars[var];
+                self.var_type_of(&declared);
+                let ok = matches!(self.out[start..].trim_end(), "uint8_t *" | "const uint8_t *");
+                self.out.truncate(start);
+                ok
+            }
+            Expr::FrameAddr(offset) => self.ast.frame_object(offset).is_some_and(|object| {
+                !object.scalar
+                    && object.param.is_none()
+                    && object.struct_id.is_none()
+                    && offset == object.offset
+            }),
+            _ => false,
+        }
+    }
+
+    /// Prints the index expression inside `[...]`, omitting redundant widening casts when C's
+    /// subscript conversion already zero- or sign-extends the narrow variable identically.
+    fn array_index_expr(&mut self, index: ExprId) {
+        let ast = self.ast;
+        match ast.expr(index) {
+            Expr::Op { op: Op::ZExt, sub, args: [inner, ..], .. }
+                if sub.lane().is_scalar()
+                    && matches!(ast.expr(inner), Expr::Var(v) if ast.vars[v].class == VarClass::Unsigned && is_standard(ast.ty(inner).bits())) =>
+            {
+                self.expr(inner, Want::Z, Ctx::NONE);
+            }
+            Expr::Op { op: Op::SExt, sub, args: [inner, ..], .. }
+                if sub.lane().is_scalar()
+                    && matches!(ast.expr(inner), Expr::Var(v) if ast.vars[v].class == VarClass::Signed && is_standard(ast.ty(inner).bits())) =>
+            {
+                self.expr(inner, Want::S, Ctx::NONE);
+            }
+            _ => self.expr(index, Want::Int, Ctx::NONE),
+        }
     }
 
     /// Prints the location at `addr` by name when it has one for an access of `bits` bits: a

@@ -43,7 +43,7 @@ uint64_t sub_1100(uint64_t r1)
     uint64_t v1, v2;
 
     v1 = 0;
-    for (v2 = 0; v1 < r1; v2 = v2 + v1, v1 = v1 + 1) {
+    for (v2 = 0; v1 < r1; v2 += v1, v1 += 1) {
     }
     return /*r0*/ v2;
 }
@@ -78,7 +78,7 @@ uint64_t sub_1200(uint64_t r1, uint64_t r2)
 {
     uint64_t v1, v2;
 
-    for (v1 = 0; v1 < 5; v1 = v1 + 1, v2 = r2, r2 = r1, r1 = v2) {
+    for (v1 = 0; v1 < 5; v1 += 1, v2 = r2, r2 = r1, r1 = v2) {
     }
     return /*r0*/ r1 - r2;
 }
@@ -895,9 +895,9 @@ uint64_t sub_1000(uint64_t r1, uint64_t r2)
     v1 = 0;
     v2 = 0;
     while (v1 < r1) {
-        v2 = v2 + *(uint64_u *)r2;
+        v2 += *(uint64_u *)r2;
         *(uint64_u *)(r2 + 8) = v2;
-        v1 = v1 + 1;
+        v1 += 1;
     }
     return /*r0*/ v2;
 }
@@ -933,7 +933,7 @@ uint64_t sub_2000(uint64_t r1)
 
     v1 = 0;
     while (v1 < r1) {
-        v1 = v1 + 1;
+        v1 += 1;
     }
     return /*r0*/ r1;
 }
@@ -970,7 +970,7 @@ uint64_t sub_3000(uint64_t r1)
 
     v1 = r1;
     while (*(uint8_t *)v1 != 0) {
-        v1 = v1 + 1;
+        v1 += 1;
     }
     return /*r0*/ v1 - r1;
 }
@@ -1001,6 +1001,35 @@ fn guard_on_another_value_keeps_the_do_while() {
          }",
     );
     assert!(text.contains("if (r2 > 0) {") && text.contains("} while (v1 < r1);"), "{text}");
+}
+
+/// A guarded `do-while` with a side-effecting pre-header call must not hoist the call above a
+/// `while` loop, even when the guard matches the latch test.
+#[test]
+fn preheader_call_keeps_the_do_while() {
+    let text = support::emit(
+        "func @0x1000 isa=test form=ssa {
+         b0:
+           v0:64 = entryreg r1
+           v1:64 = entryreg r2
+           v2:1 = ult v0, v1
+           branch v2, b1, b3
+         b1:
+           v3:64 = const 0x2000
+           v4 = call v3 direct=0x2000 [r1=v0] -> {r0}
+           v9:64 = calldef v4, r0
+           jump b2(v0)
+         b2(v5:64):
+           v6:64 = const 1
+           v7:64 = add v5, v6
+           store v9, v7
+           v8:1 = ult v7, v1
+           branch v8, b2(v7), b3
+         b3:
+           return [r0=v1]
+         }",
+    );
+    assert!(text.contains("if (") && text.contains("do {") && text.contains("} while ("), "{text}");
 }
 
 /// Rotated loops in many variants (comparison, start value, a value live after the loop, a
@@ -1429,8 +1458,8 @@ uint64_t sub_2100(uint64_t r1)
 
     v1 = 0.0;
     do {
-        v1 = v1 + 1.0;
-        r1 = r1 - 1;
+        v1 += 1.0;
+        r1 -= 1;
     } while (r1 != 0);
     return /*r0*/ as_u64(v1);
 }
@@ -1759,7 +1788,7 @@ b3:
         fd_emit::check_likely_lowered(input, &scratch, &mut LikelyScratch::default())
             .expect("nothing hidden");
     });
-    assert!(withdrawn.contains("v2 + v1") && !text.contains("v2 + v1"), "{text}\n---\n{withdrawn}");
+    assert!(withdrawn.contains("v2 += v1") && !text.contains("v2 += v1"), "{text}\n---\n{withdrawn}");
     let value = Facts {
         result: Some(ResultFact { regs: &[R0], ty: None, bits: 0, likely: true }),
         ..Facts::default()
@@ -1959,7 +1988,7 @@ void sub_1200(uint64_t r1)
     v1 = 1;
     do {
         *(uint32_u *)r1 = (uint32_t)r1 + v1;
-        v1 = v1 + 1;
+        v1 += 1;
     } while (v1 != 5);
     return;
 }
@@ -1987,7 +2016,7 @@ b2:
 }"#,
     );
     assert!(
-        text.contains("for (;;)") && text.contains("v1 = v1 + 1;\n        } else {\n            break;"),
+        text.contains("for (;;)") && text.contains("v1 += 1;\n        } else {\n            break;"),
         "{text}"
     );
 }
@@ -2020,7 +2049,7 @@ void sub_1300(uint64_t r1)
 {
     while (*(uint64_u *)r1 != 0) {
         *(uint64_u *)r1 = r1;
-        r1 = r1 + 16;
+        r1 += 16;
     }
     return;
 }
@@ -2538,4 +2567,51 @@ b6(v12:64):
 }"#;
     let text = support::emit_with(live_ir, &Facts::default(), &fd_emit::NoNames, EmitOptions::default());
     assert!(!text.contains(" && "), "live flag must not fuse:\n{text}");
+}
+
+/// Self-updates print with compound assignment operators (`+=`, `^=`, `<<=`) and scaled
+/// element addresses print as array indexing (`((uint32_u *)arr)[v1]`).
+#[test]
+fn compound_assignments_and_array_indexing() {
+    let ir = r#"func @0x1500 isa=test form=ssa {
+b0:
+  v0:64 = entryreg r1
+  v1:64 = entryreg r2
+  v2:64 = const 0
+  v3:64 = const 0
+  v4:64 = const 1
+  jump b1(v2, v3, v4)
+b1(v5:64, v6:64, v7:64):
+  v8:1 = ult v5, v1
+  branch v8, b2, b3
+b2:
+  v9:64 = const 2
+  v10:64 = shl v5, v9
+  v11:64 = add v0, v10
+  v12:32 = load v11
+  v13:64 = zext v12
+  v14:64 = xor v6, v13
+  v15:64 = const 1
+  v16:64 = shl v7, v15
+  v17:64 = add v5, v15
+  jump b1(v17, v14, v16)
+b3:
+  v18:64 = add v6, v7
+  return [r0=v18]
+}"#;
+    let params = [
+        ParamFact {
+            loc: ParamLoc::Reg(R1),
+            name: Some("arr"),
+            ty: Some(TypeHint::Ptr { pointee: None }),
+            likely: false,
+        },
+        ParamFact { loc: ParamLoc::Reg(R2), name: Some("n"), ty: None, likely: false },
+    ];
+    let facts = Facts { params: Some(&params), ..Facts::default() };
+    let text = support::emit_with(ir, &facts, &fd_emit::NoNames, EmitOptions::default());
+    assert!(text.contains("((uint32_u *)arr)[v1]"), "expected scaled array index:\n{text}");
+    assert!(text.contains("v2 ^= (uint64_t)((uint32_u *)arr)[v1]"), "expected compound xor:\n{text}");
+    assert!(text.contains("v3 <<= 1"), "expected compound shift:\n{text}");
+    assert!(text.contains("v1 += 1"), "expected compound add in loop step:\n{text}");
 }

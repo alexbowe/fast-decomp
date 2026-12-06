@@ -12,11 +12,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use fd_pipeline::fd_project::json::{self as pjson, Json};
 use fd_pipeline::fd_project::{self, Project};
-use fd_pipeline::{FuncId, JsonWriter, Resident, Selector, Session, TextOptions, Va};
+use fd_pipeline::{FuncId, FuncOptions, JsonWriter, Resident, Selector, Session, TextOptions, Va, Worker};
 
 use crate::search::Blob;
 use crate::{Args, Failure, usage_error};
@@ -118,6 +118,7 @@ pub(crate) const OPS: &[Op] = &[
             ADDRESS,
             p("addresses", Kind::Bool, "end every statement with the address of its machine instruction"),
             p("facts", Kind::Bool, "include the facts (default true); false returns the text only"),
+            p("exact", Kind::Bool, "in --lazy mode, promote to full whole-program analysis before rendering"),
             MAX_BYTES,
             OFFSET,
         ],
@@ -230,6 +231,11 @@ pub(crate) const OPS: &[Op] = &[
         name: "changes_since",
         about: "The functions whose text changed after change token `token` (every answer carries the current token): re-read those you have read. Paged.",
         params: &[req("token", Kind::Int, "a token from an earlier answer"), LIMIT_P, CURSOR],
+    },
+    Op {
+        name: "analyze",
+        about: "Promote a --lazy session to full whole-program analysis (no-op if already full).",
+        params: &[],
     },
     Op {
         name: "batch",
@@ -500,15 +506,97 @@ fn regex(pattern: &str) -> Result<regex_lite::Regex, OpError> {
         .map_err(|e| bad("bad-param", format!("`regex`: {e}")))
 }
 
+/// Analysis backend of a `serve` / `mcp` session: either demand-first (`--lazy`) or full
+/// whole-program (`Resident`).
+enum Backend {
+    Lazy {
+        session: Box<Session>,
+        worker: Box<std::cell::RefCell<Worker>>,
+        open_time: Duration,
+        generation: u64,
+    },
+    Full(Box<Resident>),
+    Promoting,
+}
+
+struct CacheKey<'a> {
+    mode: &'a str,
+    stamp: &'a Stamp,
+    va: Va,
+    addresses: bool,
+    facts: bool,
+}
+
+/// Lightweight persistent on-disk cache of per-function decompile outputs (`--cache DIR`).
+/// Keyed by binary quick-hash, size, crate version, mode, project stamp hash, VA and flags.
+struct DiskCache {
+    dir: PathBuf,
+    bin_key: String,
+}
+
+impl DiskCache {
+    fn new(root: PathBuf, session: &Session) -> Option<Self> {
+        let data = session.image().data();
+        let qh = fd_project::quick_hash(data);
+        let bin_key = format!("v{}-{}-{qh}", env!("CARGO_PKG_VERSION"), data.len());
+        let dir = root.join(&bin_key);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(DiskCache { dir, bin_key })
+    }
+
+    fn key_path(&self, key: &CacheKey<'_>) -> PathBuf {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&mut h, self.bin_key.as_bytes());
+        mix(&mut h, key.mode.as_bytes());
+        mix(&mut h, &[u8::from(key.addresses), u8::from(key.facts)]);
+        for entry in &key.stamp.0 {
+            if let Some((len, mtime)) = entry {
+                mix(&mut h, &len.to_le_bytes());
+                if let Ok(d) = mtime.duration_since(SystemTime::UNIX_EPOCH) {
+                    mix(&mut h, &d.as_nanos().to_le_bytes());
+                }
+            } else {
+                mix(&mut h, &[0xff]);
+            }
+        }
+        self.dir.join(format!("{:x}_{:016x}.cache", key.va.0, h))
+    }
+
+    fn get(&self, key: &CacheKey<'_>) -> Option<(String, String)> {
+        let raw = std::fs::read_to_string(self.key_path(key)).ok()?;
+        let (fields, text) = raw.split_once('\n')?;
+        Some((fields.to_string(), text.to_string()))
+    }
+
+    fn put(&self, key: &CacheKey<'_>, fields: &str, text: &str) {
+        let dst = self.key_path(key);
+        let tmp = dst.with_extension(format!("tmp.{}", std::process::id()));
+        let mut buf = String::with_capacity(fields.len() + 1 + text.len());
+        buf.push_str(fields);
+        buf.push('\n');
+        buf.push_str(text);
+        if std::fs::write(&tmp, buf).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
+}
+
 /// The resident session and what the protocol keeps around it.
 pub(crate) struct Server {
-    resident: Resident,
+    backend: Backend,
     file: String,
     /// The project directory: `--project`, else `FILE.fdproj` (which may not exist yet).
     dir: PathBuf,
     force: bool,
     stamp: Stamp,
     sha256: Option<String>,
+    cache: Option<DiskCache>,
     /// The strings' texts (as written, and ASCII-lower-cased) and the functions' names in every
     /// form, lower-cased, with the change token they were built at: for searches.
     strings_text: std::cell::OnceCell<(Blob, Blob)>,
@@ -516,7 +604,7 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    /// Opens FILE and analyses the whole program (progress on standard error).
+    /// Opens FILE and analyses the whole program (or just discovers it with `--lazy`).
     pub(crate) fn open(args: &Args) -> Result<Server, Failure> {
         let options = args.options()?;
         if cfg!(panic = "abort") {
@@ -528,39 +616,110 @@ impl Server {
             Some(d) => PathBuf::from(d),
             None => fd_project::default_dir(Path::new(&args.file)),
         };
-        eprintln!("fast-decomp: {}: analysing the whole program (once)...", args.file);
+        let lazy = args.has("--lazy");
         let clock = Instant::now();
-        let resident =
-            Resident::open(&args.file, &options).map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
-        for message in resident.session().debug_messages() {
-            eprintln!("fast-decomp: {}: {message}", args.file);
-        }
-        fd_pipeline::release_free_memory();
-        eprintln!(
-            "fast-decomp: {}: ready: {} functions in {:.2} s{}",
-            args.file,
-            resident.session().program().num_functions(),
-            clock.elapsed().as_secs_f64(),
-            resident
-                .session()
-                .project()
-                .map_or(String::new(), |b| format!(", project {}", b.project.dir.display()))
-        );
+        let backend = if lazy {
+            eprintln!("fast-decomp: {}: opening in --lazy mode (discovery only)...", args.file);
+            let opts = fd_pipeline::Options { keep_names: true, ..options };
+            let session = fd_pipeline::open(&args.file, &opts)
+                .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
+            for message in session.debug_messages() {
+                eprintln!("fast-decomp: {}: {message}", args.file);
+            }
+            let elapsed = clock.elapsed();
+            eprintln!(
+                "fast-decomp: {}: ready (lazy): {} functions in {:.2} s{}",
+                args.file,
+                session.program().num_functions(),
+                elapsed.as_secs_f64(),
+                session.project().map_or(String::new(), |b| format!(", project {}", b.project.dir.display()))
+            );
+            Backend::Lazy {
+                session: Box::new(session),
+                worker: Box::new(std::cell::RefCell::new(Worker::new())),
+                open_time: elapsed,
+                generation: 0,
+            }
+        } else {
+            eprintln!("fast-decomp: {}: analysing the whole program (once)...", args.file);
+            let resident = Resident::open(&args.file, &options)
+                .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
+            for message in resident.session().debug_messages() {
+                eprintln!("fast-decomp: {}: {message}", args.file);
+            }
+            fd_pipeline::release_free_memory();
+            eprintln!(
+                "fast-decomp: {}: ready: {} functions in {:.2} s{}",
+                args.file,
+                resident.session().program().num_functions(),
+                clock.elapsed().as_secs_f64(),
+                resident
+                    .session()
+                    .project()
+                    .map_or(String::new(), |b| format!(", project {}", b.project.dir.display()))
+            );
+            Backend::Full(Box::new(resident))
+        };
         let stamp = stamp(&dir);
+        let cache = args.value("--cache").and_then(|c| {
+            let sess = match &backend {
+                Backend::Lazy { session, .. } => session.as_ref(),
+                Backend::Full(r) => r.session(),
+                Backend::Promoting => return None,
+            };
+            DiskCache::new(PathBuf::from(c), sess)
+        });
         Ok(Server {
-            resident,
+            backend,
             file: args.file.clone(),
             dir,
             force: args.has("--force"),
             stamp,
             sha256: None,
+            cache,
             strings_text: std::cell::OnceCell::new(),
             names_text: std::cell::RefCell::new(None),
         })
     }
 
+    fn is_lazy(&self) -> bool {
+        matches!(self.backend, Backend::Lazy { .. })
+    }
+
+    fn mode_str(&self) -> &'static str {
+        if self.is_lazy() { "lazy" } else { "full" }
+    }
+
+    /// Promotes a `--lazy` session to full whole-program `Resident` analysis (no-op if already full).
+    fn promote(&mut self) -> Result<&Resident, OpError> {
+        if matches!(self.backend, Backend::Lazy { .. }) {
+            let old = std::mem::replace(&mut self.backend, Backend::Promoting);
+            if let Backend::Lazy { session, .. } = old {
+                let clock = Instant::now();
+                eprintln!("fast-decomp: {}: promoting lazy session to full analysis...", self.file);
+                let resident = Resident::with_session(*session)
+                    .map_err(|e| failed("internal", format!("whole-program analysis failed: {e}")))?;
+                fd_pipeline::release_free_memory();
+                eprintln!(
+                    "fast-decomp: {}: full analysis ready in {:.2} s",
+                    self.file,
+                    clock.elapsed().as_secs_f64()
+                );
+                self.backend = Backend::Full(Box::new(resident));
+            }
+        }
+        match &self.backend {
+            Backend::Full(r) => Ok(r),
+            _ => Err(failed("internal", "session backend unavailable after promotion")),
+        }
+    }
+
     pub(crate) fn token(&self) -> u64 {
-        self.resident.generation()
+        match &self.backend {
+            Backend::Lazy { generation, .. } => *generation,
+            Backend::Full(r) => r.generation(),
+            Backend::Promoting => 0,
+        }
     }
 
     /// Takes the project files as they are on disk now when they changed since the session
@@ -577,24 +736,45 @@ impl Server {
     fn reload(&mut self) -> Result<(), OpError> {
         self.stamp = stamp(&self.dir);
         if !self.dir.join(fd_project::META_FILE).exists() {
-            if self.resident.session().project().is_some() {
-                self.resident.set_project(None, false);
+            match &mut self.backend {
+                Backend::Lazy { session, generation, .. } => {
+                    if session.project().is_some() {
+                        session.set_project(None, false);
+                        *generation += 1;
+                    }
+                }
+                Backend::Full(resident) => {
+                    if resident.session().project().is_some() {
+                        resident.set_project(None, false);
+                    }
+                }
+                Backend::Promoting => {}
             }
             return Ok(());
         }
-        let session = self.resident.session();
-        let (project, unverified) = fd_pipeline::read_project(session, &self.dir, self.force)
+        let (project, unverified) = fd_pipeline::read_project(self.session(), &self.dir, self.force)
             .map_err(|e| failed("project", format!("the project could not be read again: {e}")))?;
-        let update = self.resident.set_project(Some(Arc::new(project)), unverified);
-        // The tables the change rebuilt (names, class types) leave their old copies free:
-        // returned to the system, so that hours of annotations do not keep them resident.
-        fd_pipeline::release_free_memory();
-        eprintln!(
-            "fast-decomp: project read again ({} texts may have changed; {:.1} ms; token {})",
-            update.affected,
-            update.time.as_secs_f64() * 1e3,
-            update.generation
-        );
+        match &mut self.backend {
+            Backend::Lazy { session, generation, .. } => {
+                session.set_project(Some(Arc::new(project)), unverified);
+                *generation += 1;
+                fd_pipeline::release_free_memory();
+                eprintln!("fast-decomp: project read again (lazy; token {})", *generation);
+            }
+            Backend::Full(resident) => {
+                let update = resident.set_project(Some(Arc::new(project)), unverified);
+                // The tables the change rebuilt (names, class types) leave their old copies free:
+                // returned to the system, so that hours of annotations do not keep them resident.
+                fd_pipeline::release_free_memory();
+                eprintln!(
+                    "fast-decomp: project read again ({} texts may have changed; {:.1} ms; token {})",
+                    update.affected,
+                    update.time.as_secs_f64() * 1e3,
+                    update.generation
+                );
+            }
+            Backend::Promoting => {}
+        }
         Ok(())
     }
 
@@ -645,6 +825,7 @@ impl Server {
             "project_check" => self.project_check(&mut j)?,
             "project_status" => self.project_status(&mut j)?,
             "changes_since" => self.changes_since(&mut j, params)?,
+            "analyze" => self.analyze(&mut j)?,
             "batch" => self.batch(&mut j, params)?,
             _ => return Err(bad("unknown-op", format!("no operation `{op}`"))),
         }
@@ -653,7 +834,11 @@ impl Server {
     }
 
     fn session(&self) -> &Session {
-        self.resident.session()
+        match &self.backend {
+            Backend::Lazy { session, .. } => session,
+            Backend::Full(r) => r.session(),
+            Backend::Promoting => unreachable!("backend promoted without restoring"),
+        }
     }
 
     /// The function a request names (`function` or `address`).
@@ -710,10 +895,15 @@ impl Server {
 
     fn info(&self, j: &mut JsonWriter) {
         let session = self.session();
-        let stats = self.resident.open_stats();
+        let open_seconds = match &self.backend {
+            Backend::Lazy { open_time, .. } => open_time.as_secs_f64(),
+            Backend::Full(r) => r.open_stats().total.as_secs_f64(),
+            Backend::Promoting => 0.0,
+        };
         j.str_field("binary", &self.file);
+        j.str_field("mode", self.mode_str());
         j.str_field("format", &format!("{:?}", session.image().format()));
-        j.str_field("abi", if session.abi().args_share_positions { "win64" } else { "sysv" });
+        j.str_field("abi", session.abi().name);
         j.u64_field("functions", session.program().num_functions() as u64);
         match session.project() {
             Some(b) => j.str_field("project", &b.project.dir.display().to_string()),
@@ -721,7 +911,7 @@ impl Server {
         }
         j.str_field("project_dir", &self.dir.display().to_string());
         j.u64_field("token", self.token());
-        j.f64_field("open_seconds", stats.total.as_secs_f64(), 2);
+        j.f64_field("open_seconds", open_seconds, 2);
         if let Some((anon, file)) = fd_pipeline::rss_now() {
             j.u64_field("resident_mb", (anon + file) / 1_000_000);
         }
@@ -736,7 +926,11 @@ impl Server {
         j.end_object();
         j.str_field(
             "guarantee",
-            "every decompile text is the text a full export writes with the current project, before and after annotations",
+            if self.is_lazy() {
+                "lazy mode: functions are decompiled locally on demand; pass `exact: true` or call `analyze` for whole-program export parity"
+            } else {
+                "every decompile text is the text a full export writes with the current project, before and after annotations"
+            },
         );
     }
 
@@ -781,20 +975,100 @@ impl Server {
         Ok(())
     }
 
-    fn decompile(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+    fn decompile(&mut self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
         let id = self.select(params)?;
-        let text_options = TextOptions { addresses: params.flag("addresses", false)? };
-        let mut worker = self.resident.worker();
-        let rendered = self.resident.render(id, &mut worker, text_options);
-        if params.flag("facts", true)? {
-            fd_pipeline::write_decompile_fields(j, self.session(), &rendered.output, &rendered.text);
-        } else {
-            j.str_field("address", &self.session().program().function(id).entry().to_string());
-            j.str_field("name", &self.session().names().function(id).to_string());
-            j.str_field("state", rendered.output.state.name());
+        let addresses = params.flag("addresses", false)?;
+        let facts = params.flag("facts", true)?;
+        let exact = params.flag("exact", false)?;
+        if exact && self.is_lazy() {
+            self.promote()?;
         }
-        j.u64_field("changed_in", self.resident.text_state(id).1);
-        write_window(j, &rendered.text, params)
+        let va = self.session().program().function(id).entry();
+        let mode = self.mode_str();
+        let text_options = TextOptions { addresses };
+        let cache_key = CacheKey { mode, stamp: &self.stamp, va, addresses, facts };
+
+        if let Some(cache) = &self.cache
+            && let Some((cached_fields, cached_text)) = cache.get(&cache_key)
+        {
+            if !cached_fields.is_empty() {
+                j.raw_fields(&cached_fields);
+            }
+            let changed_in = match &self.backend {
+                Backend::Full(r) => r.text_state(id).1,
+                _ => self.token(),
+            };
+            j.u64_field("changed_in", changed_in);
+            j.bool_field("cache_hit", true);
+            return write_window(j, &cached_text, params);
+        }
+
+        let (fields_json, text, changed_in) = match &self.backend {
+            Backend::Full(resident) => {
+                let mut worker = resident.worker();
+                let rendered = resident.render(id, &mut worker, text_options);
+                let mut f = JsonWriter::compact();
+                f.begin_object();
+                if facts {
+                    fd_pipeline::write_decompile_fields(
+                        &mut f,
+                        resident.session(),
+                        &rendered.output,
+                        &rendered.text,
+                    );
+                } else {
+                    f.str_field("address", &va.to_string());
+                    f.str_field("name", &resident.session().names().function(id).to_string());
+                    f.str_field("state", rendered.output.state.name());
+                }
+                f.end_object();
+                let line = f.into_line();
+                let inner =
+                    line.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or("").to_string();
+                (inner, rendered.text, resident.text_state(id).1)
+            }
+            Backend::Lazy { session, worker, generation, .. } => {
+                let mut w = worker.borrow_mut();
+                let opts = FuncOptions { verify: None, text: text_options };
+                let output = session.decompile_one(id, &mut w, &opts);
+                let text = output.text.to_string();
+                let mut f = JsonWriter::compact();
+                f.begin_object();
+                if facts {
+                    fd_pipeline::write_decompile_fields(&mut f, session, &output, &text);
+                } else {
+                    f.str_field("address", &va.to_string());
+                    f.str_field("name", &session.names().function(id).to_string());
+                    f.str_field("state", output.state.name());
+                }
+                f.end_object();
+                let line = f.into_line();
+                let inner =
+                    line.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or("").to_string();
+                (inner, text, *generation)
+            }
+            Backend::Promoting => return Err(failed("internal", "session backend unavailable")),
+        };
+
+        if let Some(cache) = &self.cache {
+            cache.put(&cache_key, &fields_json, &text);
+        }
+        if !fields_json.is_empty() {
+            j.raw_fields(&fields_json);
+        }
+        j.u64_field("changed_in", changed_in);
+        write_window(j, &text, params)
+    }
+
+    fn analyze(&mut self, j: &mut JsonWriter) -> Result<(), OpError> {
+        let was_lazy = self.is_lazy();
+        let clock = Instant::now();
+        let resident = self.promote()?;
+        j.str_field("mode", "full");
+        j.bool_field("promoted", was_lazy);
+        j.u64_field("functions", resident.session().program().num_functions() as u64);
+        j.f64_field("seconds", clock.elapsed().as_secs_f64(), 3);
+        Ok(())
     }
 
     fn disasm(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
@@ -1198,7 +1472,7 @@ impl Server {
         if given != 1 {
             return Err(bad("bad-param", "give exactly one of `record`, `records` and `types`"));
         }
-        let session = self.resident.session();
+        let session = self.session();
         let (project, unverified) =
             fd_pipeline::read_project(session, &self.dir, self.force).map_err(|e| bad("project", e))?;
         let clock = Instant::now();
@@ -1306,7 +1580,7 @@ impl Server {
         Ok(())
     }
 
-    fn changes_since(&self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
+    fn changes_since(&mut self, j: &mut JsonWriter, params: &Params<'_>) -> Result<(), OpError> {
         let token = params.uint("token")?.unwrap_or(0);
         if token > self.token() {
             return Err(bad(
@@ -1314,16 +1588,17 @@ impl Server {
                 format!("`token`: {token} is later than the session's {}", self.token()),
             ));
         }
-        let changed = self.resident.changes_since(token);
+        let resident = self.promote()?;
+        let changed = resident.changes_since(token);
         let (range, next) = page(changed.len(), params.cursor()?, params.limit()?);
-        let session = self.session();
+        let session = resident.session();
         j.u64_field("since", token);
         j.array_field("functions");
         for &id in &changed[range] {
             j.begin_object();
             j.str_field("address", &session.program().function(id).entry().to_string());
             j.str_field("name", &session.names().function(id).to_string());
-            j.u64_field("changed_in", self.resident.text_state(id).1);
+            j.u64_field("changed_in", resident.text_state(id).1);
             j.end_object();
         }
         j.end_array();

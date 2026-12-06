@@ -1,0 +1,30 @@
+# Example unified evaluation suite for `scripts/bench/eval.py`
+# Run with: python3 scripts/bench/eval.py --suite scripts/bench/suite.example.toml
+
+[tools]
+# Leave blank to auto-detect target/bench-max or target/release
+# fast_decomp = "target/bench-max/fast-decomp"
+# baseline = "target/release/fast-decomp"
+
+[tier0]
+determinism = true
+serve = true
+
+[tier1]
+selfcheck = false
+
+[tier2]
+decompile_eval_smoke = true
+decbench_smoke = true
+# decompile_eval_dataset = "path/to/humaneval_decompile.jsonl"
+# decbench_manifest = "path/to/decbench_tasks.json"
+
+[[target]]
+preset = "ninja"
+
+# [[target]]
+# preset = "sqlite"
+
+# [[target]]
+# path = "path/to/app.exe"
+# pdb = "path/to/app.pdb"

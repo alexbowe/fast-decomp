@@ -46,6 +46,15 @@ impl JsonWriter {
         self.out.push_str(json.trim_end());
     }
 
+    /// Pre-serialized `"key":val,...` object fields appended directly into the current object.
+    pub fn raw_fields(&mut self, fields_json: &str) {
+        if fields_json.is_empty() {
+            return;
+        }
+        self.element();
+        self.out.push_str(fields_json);
+    }
+
     /// A value already written as JSON, as an element of an array.
     pub fn raw_element(&mut self, json: &str) {
         self.element();

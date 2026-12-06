@@ -133,7 +133,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "decompile",
-        usage: "decompile FILE (--function NAME | --address VA) [--exact | --local] [--json] [--verify] [--seeds N] [--addresses] [--no-unthread] [--jobs N]",
+        usage: "decompile FILE (--function NAME | --address VA) [--exact | --local] [--compilable] [--json] [--verify] [--seeds N] [--addresses] [--no-unthread] [--jobs N]",
         about: "Decompiles one function to C on standard output (the types and helpers it uses are\n\
                 in fd_prelude.h, which export writes). --exact prints the text a full export writes\n\
                 (the whole program is analysed first: about the time of an export); --local analyses\n\
@@ -150,6 +150,7 @@ const COMMANDS: &[Command] = &[
             ("--address", true),
             ("--exact", false),
             ("--local", false),
+            ("--compilable", false),
             ("--json", false),
             ("--verify", false),
             ("--seeds", true),
@@ -373,14 +374,19 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "serve",
-        usage: "serve FILE [--project DIR] [--jobs N]",
+        usage: "serve FILE [--lazy] [--cache DIR] [--project DIR] [--jobs N]",
         about: "A resident session for agents (docs/reference/SERVE.md): analyses the whole program once, then answers\n\
                 newline-delimited JSON requests on standard input with one JSON line each on standard\n\
                 output ({\"id\":1,\"op\":\"decompile\",\"function\":\"main\"}; {\"op\":\"help\"} lists the\n\
-                operations). Every decompiled text equals what a full export writes with the current\n\
-                project; annotations go through `annotate` (or the project's files: edits are noticed)\n\
-                and `changes_since` lists the texts they changed. Logs go to standard error.",
+                operations). With --lazy, starts immediately after discovery and decompiles functions on\n\
+                demand (promoting to full analysis via `analyze`, `changes_since`, or `decompile` with\n\
+                `exact: true`). --cache DIR persists rendered function outputs across restarts. Every\n\
+                decompiled text in full mode equals what a full export writes with the current project;\n\
+                annotations go through `annotate` (or the project's files: edits are noticed) and\n\
+                `changes_since` lists the texts they changed. Logs go to standard error.",
         flags: &[
+            ("--lazy", false),
+            ("--cache", true),
             JOBS,
             PDB,
             NO_DEBUG,
@@ -396,10 +402,13 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "mcp",
-        usage: "mcp FILE [--project DIR] [--jobs N]",
+        usage: "mcp FILE [--lazy] [--cache DIR] [--project DIR] [--jobs N]",
         about: "The resident session of `serve` as a Model Context Protocol server over standard input and\n\
-                output (JSON-RPC, one message per line): every operation is a tool (docs/reference/SERVE.md).",
+                output (JSON-RPC, one message per line): every operation is a tool (docs/reference/SERVE.md).\n\
+                Supports --lazy for instant demand-first startup and --cache DIR for persistent caching.",
         flags: &[
+            ("--lazy", false),
+            ("--cache", true),
             JOBS,
             PDB,
             NO_DEBUG,
@@ -1053,6 +1062,11 @@ fn cmd_decompile(args: &Args) -> Result<ExitCode, Failure> {
             local
         };
         (output.state, text)
+    };
+    let text = if args.has("--compilable") && !args.has("--json") {
+        format!("{}\n{text}", fd_pipeline::PRELUDE)
+    } else {
+        text
     };
     out(&text)?;
     Ok(if state == State::Ok || state == State::SizeCutoff {

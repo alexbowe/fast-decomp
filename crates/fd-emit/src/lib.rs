@@ -51,7 +51,7 @@
 //! };
 //! let mut text = String::new();
 //! emit(&input, &mut text, &mut EmitScratch::new());
-//! assert!(text.contains("v1 = v1 + 1;"), "{text}");
+//! assert!(text.contains("v1 += 1;"), "{text}");
 //! fd_emit::check_ast(&input, &[1, 2, 3]).unwrap();
 //! ```
 

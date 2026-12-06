@@ -36,6 +36,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
@@ -175,6 +176,63 @@ def _win_query_job(job):
     return peak_rss, cpu_s
 
 
+def process_rss_bytes(pid):
+    """Best-effort live RSS (in bytes) of a running process across Windows, Linux, macOS."""
+    if sys.platform == "win32":
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+        h = _KERNEL32.OpenProcess(0x0400 | 0x0010, False, pid)
+        if not h:
+            return None
+        try:
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(pmc)
+            if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                return int(pmc.WorkingSetSize)
+        finally:
+            _KERNEL32.CloseHandle(h)
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) * 1024
+        except OSError:
+            return None
+        return None
+    try:
+        out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL)
+        val = out.strip()
+        if val:
+            return int(val) * 1024
+    except Exception:
+        pass
+    return None
+
+
+def _waitstatus_to_returncode(status):
+    if hasattr(os, "waitstatus_to_exitcode"):
+        return os.waitstatus_to_exitcode(status)
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return -os.WTERMSIG(status)
+    return 1
+
+
 def run_measured(cmd, cwd=None, env=None, timeout=None, shared_job=None):
     own_job = None
     job = shared_job
@@ -187,20 +245,66 @@ def run_measured(cmd, cwd=None, env=None, timeout=None, shared_job=None):
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if sys.platform == "win32" and job:
         _KERNEL32.AssignProcessToJobObject(job, int(proc._handle))
-    timed_out = False
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.kill()
-        stdout, stderr = proc.communicate()
-    wall_s = time.perf_counter() - t0
 
+    timed_out = False
     peak_rss = None
     cpu_s = None
-    if sys.platform == "win32" and own_job:
-        peak_rss, cpu_s = _win_query_job(own_job)
-        _KERNEL32.CloseHandle(own_job)
+
+    if sys.platform == "win32":
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            stdout, stderr = proc.communicate()
+        wall_s = time.perf_counter() - t0
+        if own_job:
+            peak_rss, cpu_s = _win_query_job(own_job)
+            _KERNEL32.CloseHandle(own_job)
+    else:
+        # Drain stdout/stderr concurrently, then reap with os.wait4() to get exact
+        # per-child peak RSS (ru_maxrss) and CPU time (ru_utime + ru_stime) on macOS & Linux.
+        out_buf = []
+        err_buf = []
+
+        def _drain(stream, dst):
+            try:
+                dst.append(stream.read())
+            finally:
+                stream.close()
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        timer = None
+        if timeout is not None:
+            def _on_timeout():
+                nonlocal timed_out
+                timed_out = True
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            timer = threading.Timer(timeout, _on_timeout)
+            timer.daemon = True
+            timer.start()
+
+        try:
+            _, status, rusage = os.wait4(proc.pid, 0)
+            proc.returncode = _waitstatus_to_returncode(status)
+            cpu_s = float(rusage.ru_utime + rusage.ru_stime)
+            # macOS reports ru_maxrss in bytes; Linux/BSD report it in KiB.
+            peak_rss = int(rusage.ru_maxrss) if sys.platform == "darwin" else int(rusage.ru_maxrss) * 1024
+        finally:
+            if timer is not None:
+                timer.cancel()
+        t_out.join()
+        t_err.join()
+        wall_s = time.perf_counter() - t0
+        stdout = out_buf[0] if out_buf else ""
+        stderr = err_buf[0] if err_buf else ""
 
     return {
         "exit": proc.returncode,
@@ -312,9 +416,9 @@ def analyze_c_output(c_path, kind):
 # Tool Runners
 # ---------------------------------------------------------------------------
 
-def bench_fast_decomp(fd_bin, binary, out_dir, jobs, repeat):
+def bench_fast_decomp(fd_bin, binary, out_dir, jobs, repeat, label="fast-decomp", tag="fd"):
     runs = []
-    out_c = os.path.join(out_dir, "fd.c")
+    out_c = os.path.join(out_dir, f"{tag}.c")
     for _ in range(repeat):
         if os.path.exists(out_c):
             os.remove(out_c)
@@ -325,6 +429,7 @@ def bench_fast_decomp(fd_bin, binary, out_dir, jobs, repeat):
         res = run_measured(cmd)
         runs.append(res)
     walls = [r["wall_s"] for r in runs]
+    cpus = [r["cpu_s"] for r in runs if r["cpu_s"] is not None]
     peaks = [r["peak_rss_bytes"] for r in runs if r["peak_rss_bytes"] is not None]
     bench_cmd = [fd_bin, "bench", binary, "--json", "--no-project"]
     if jobs:
@@ -336,17 +441,134 @@ def bench_fast_decomp(fd_bin, binary, out_dir, jobs, repeat):
     except Exception:
         pass
     stats = analyze_c_output(out_c, "fd")
+    out_sha = sha256_file(out_c) if os.path.isfile(out_c) else None
     return {
-        "tool": "fast-decomp",
+        "tool": label,
         "binary": fd_bin,
         "jobs": jobs or os.cpu_count(),
         "wall_s": round(statistics.median(walls), 3),
         "wall_s_runs": [round(x, 3) for x in walls],
+        "cpu_s": round(statistics.median(cpus), 3) if cpus else None,
         "bench_inmem_s": round(b["wall_s"], 3),
         "peak_rss_mb": round(max(peaks) / (1024 * 1024), 1) if peaks else None,
         "output": stats,
         "out_c": out_c,
+        "out_sha256": out_sha,
         "phases": bench_json.get("phases") if isinstance(bench_json, dict) else None,
+    }
+
+
+def check_determinism(fd_bin, binary, out_dir, jobs):
+    """Verify byte-for-byte determinism between --jobs 1 and --jobs N."""
+    par_jobs = jobs if jobs and jobs > 1 else max(2, os.cpu_count() or 2)
+    out_1 = os.path.join(out_dir, "det_j1.c")
+    out_n = os.path.join(out_dir, f"det_j{par_jobs}.c")
+    for p in (out_1, out_n):
+        if os.path.exists(p):
+            os.remove(p)
+    r1 = run_measured([fd_bin, "export", binary, "--out", out_1, "--single-file", "--no-project", "--jobs", "1"])
+    rn = run_measured([fd_bin, "export", binary, "--out", out_n, "--single-file", "--no-project", "--jobs", str(par_jobs)])
+    sha1 = sha256_file(out_1) if os.path.isfile(out_1) else None
+    shan = sha256_file(out_n) if os.path.isfile(out_n) else None
+    identical = (r1["exit"] == 0 and rn["exit"] == 0 and sha1 is not None and sha1 == shan)
+    return {
+        "jobs_single": 1,
+        "jobs_parallel": par_jobs,
+        "single_wall_s": round(r1["wall_s"], 3),
+        "parallel_wall_s": round(rn["wall_s"], 3),
+        "scaling": round(r1["wall_s"] / rn["wall_s"], 2) if rn["wall_s"] else None,
+        "sha256_j1": sha1,
+        "sha256_jn": shan,
+        "byte_identical": identical,
+    }
+
+
+def bench_serve_latency(fd_bin, binary, jobs, warm_count=10, lazy=False):
+    """Measure cold-start info latency, first-function decompile latency, warm p50, and RSS."""
+    cmd = [fd_bin, "serve", binary, "--no-project"]
+    if lazy:
+        cmd.append("--lazy")
+    if jobs:
+        cmd += ["--jobs", str(jobs)]
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+    )
+    req_id = 0
+
+    def _call(op, **params):
+        nonlocal req_id
+        req_id += 1
+        t_req = time.perf_counter()
+        proc.stdin.write(json.dumps({"id": req_id, "op": op, **params}) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        dt_ms = (time.perf_counter() - t_req) * 1e3
+        if not line:
+            raise RuntimeError(f"serve closed stdout on {op}")
+        return json.loads(line), dt_ms
+
+    try:
+        info_reply, _ = _call("info")
+        cold_info_ms = (time.perf_counter() - t0) * 1e3
+        page_reply, _ = _call("functions", limit=100)
+        funcs = page_reply.get("result", {}).get("functions", []) if page_reply.get("ok") else []
+        ordinary = [f for f in funcs if "import-thunk" not in f.get("flags", [])]
+        picks = (ordinary or funcs)[: max(1, warm_count + 1)]
+
+        first_func_ms = None
+        warm_ms = []
+        for idx, fn in enumerate(picks):
+            rep, dt_ms = _call("decompile", address=fn["address"], facts=False)
+            if not rep.get("ok"):
+                continue
+            if first_func_ms is None:
+                first_func_ms = (time.perf_counter() - t0) * 1e3
+            else:
+                warm_ms.append(dt_ms)
+
+        rss_b = process_rss_bytes(proc.pid)
+        return {
+            "cold_info_ms": round(cold_info_ms, 2),
+            "first_func_ms": round(first_func_ms, 2) if first_func_ms is not None else None,
+            "warm_decompile_median_ms": round(statistics.median(warm_ms), 2) if warm_ms else None,
+            "warm_samples": len(warm_ms),
+            "serve_rss_mb": round(rss_b / (1024 * 1024), 1) if rss_b else None,
+            "functions": info_reply.get("result", {}).get("functions") if info_reply.get("ok") else None,
+        }
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        proc.wait(timeout=15)
+
+
+def compare_ab(base_res, cand_res):
+    """Compare baseline vs candidate fast-decomp runs (deltas + byte-identical check)."""
+    def _pct(old, new):
+        if old is None or new is None or old == 0:
+            return None
+        return round(((new - old) / old) * 100.0, 2)
+
+    identical = (
+        base_res.get("out_sha256") is not None
+        and base_res.get("out_sha256") == cand_res.get("out_sha256")
+    )
+    b_out = base_res.get("output") or {}
+    c_out = cand_res.get("output") or {}
+    return {
+        "baseline_binary": base_res.get("binary"),
+        "candidate_binary": cand_res.get("binary"),
+        "wall_delta_pct": _pct(base_res.get("wall_s"), cand_res.get("wall_s")),
+        "speedup": round(base_res["wall_s"] / cand_res["wall_s"], 3) if cand_res.get("wall_s") else None,
+        "inmem_delta_pct": _pct(base_res.get("bench_inmem_s"), cand_res.get("bench_inmem_s")),
+        "cpu_delta_pct": _pct(base_res.get("cpu_s"), cand_res.get("cpu_s")),
+        "rss_delta_pct": _pct(base_res.get("peak_rss_mb"), cand_res.get("peak_rss_mb")),
+        "byte_identical": identical,
+        "funcs_delta": (c_out.get("funcs_printed", 0) - b_out.get("funcs_printed", 0)),
+        "lines_delta": (c_out.get("lines", 0) - b_out.get("lines", 0)),
+        "gotos_delta": (c_out.get("gotos", 0) - b_out.get("gotos", 0)),
     }
 
 
@@ -454,6 +676,10 @@ def bench_ida_parallel(idat_bin, binary, out_dir, workers, timeout_s):
     if sys.platform == "win32" and shared_job:
         shards_peak_rss, _ = _win_query_job(shared_job)
         _KERNEL32.CloseHandle(shared_job)
+    else:
+        rss_vals = [r["peak_rss_bytes"] for r in shard_results if r.get("peak_rss_bytes")]
+        if rss_vals:
+            shards_peak_rss = sum(rss_vals)
 
     # Merge shard .c files into one file for apples-to-apples output
     out_c = os.path.join(work, "ida_parallel.c")
@@ -543,6 +769,12 @@ def main():
                     help="Cache directory for --preset binaries")
     ap.add_argument("--out", default=os.path.join(REPO, "target", "bench-out"), help="Output directory")
     ap.add_argument("--fd", help="Path to fast-decomp executable (default: target/bench-max or target/release)")
+    ap.add_argument("--baseline", help="Baseline fast-decomp executable for A/B speedup & byte-identical diff")
+    ap.add_argument("--candidate", help="Candidate fast-decomp executable for A/B comparison (default: --fd)")
+    ap.add_argument("--check-determinism", action="store_true",
+                    help="Verify byte-identical export output between --jobs 1 and --jobs N")
+    ap.add_argument("--check-serve", action="store_true",
+                    help="Measure cold-start info, first-function decompile latency, warm median, and serve RSS")
     ap.add_argument("--ida", help="Path to IDA install directory or idat/idat64 executable")
     ap.add_argument("--ida-workers", type=int, default=0,
                     help="Parallel idat workers for multi-core IDA (0 = auto min(16, cores/2); 1 = single-process)")
@@ -562,7 +794,8 @@ def main():
     if not targets:
         ap.error("Specify at least one --binary PATH or --preset NAME")
 
-    fd_bin = resolve_fd(args.fd)
+    fd_bin = resolve_fd(args.candidate or args.fd)
+    base_bin = resolve_fd(args.baseline) if args.baseline else None
     idat_bin = resolve_ida(args.ida) if args.ida else None
     ghidra_bin = resolve_ghidra(args.ghidra) if args.ghidra else None
     threads = args.jobs or os.cpu_count() or 1
@@ -593,9 +826,48 @@ def main():
         print(f"\n=== Benchmarking {name} ({entry['bytes']/(1024*1024):.2f} MB) ===", flush=True)
         fd_res = bench_fast_decomp(fd_bin, bin_path, bdir, args.jobs, args.repeat)
         entry["results"].append(fd_res)
+        cpu_str = f" | {fd_res['cpu_s']:.2f}s CPU" if fd_res.get("cpu_s") is not None else ""
         print(f"  fast-decomp ({fd_res['jobs']}t): {fd_res['wall_s']:.3f}s median "
-              f"(in-mem {fd_res['bench_inmem_s']:.3f}s) | {fd_res['output'].get('funcs_printed',0):,} funcs | "
+              f"(in-mem {fd_res['bench_inmem_s']:.3f}s){cpu_str} | {fd_res['output'].get('funcs_printed',0):,} funcs | "
               f"{fd_res['output'].get('lines',0):,} lines | {fd_res['peak_rss_mb']} MB RSS", flush=True)
+
+        if base_bin:
+            base_res = bench_fast_decomp(
+                base_bin, bin_path, bdir, args.jobs, args.repeat,
+                label="fast-decomp-baseline", tag="fd_baseline",
+            )
+            entry["results"].append(base_res)
+            ab = compare_ab(base_res, fd_res)
+            entry["ab"] = ab
+            ident_str = "BYTE-IDENTICAL" if ab["byte_identical"] else (
+                f"DIFF (funcs {ab['funcs_delta']:+d}, lines {ab['lines_delta']:+d}, gotos {ab['gotos_delta']:+d})"
+            )
+            def _fmt_pct(v):
+                return f"{v:+.2f}%" if v is not None else "n/a"
+            sp = f"{ab['speedup']:.3f}x" if ab.get("speedup") is not None else "n/a"
+            print(f"  baseline ({base_res['jobs']}t): {base_res['wall_s']:.3f}s median | "
+                  f"delta {_fmt_pct(ab['wall_delta_pct'])} (speedup {sp}) | "
+                  f"RSS {_fmt_pct(ab['rss_delta_pct'])} | {ident_str}", flush=True)
+
+        if args.check_determinism:
+            det = check_determinism(fd_bin, bin_path, bdir, args.jobs)
+            entry["determinism"] = det
+            status = "PASS (byte-identical)" if det["byte_identical"] else "FAIL (differs!)"
+            print(f"  determinism (1t vs {det['jobs_parallel']}t): {status} "
+                  f"({det['single_wall_s']:.3f}s vs {det['parallel_wall_s']:.3f}s, {det['scaling']}x scaling)",
+                  flush=True)
+
+        if args.check_serve:
+            srv = bench_serve_latency(fd_bin, bin_path, args.jobs, lazy=False)
+            srv_lazy = bench_serve_latency(fd_bin, bin_path, args.jobs, lazy=True)
+            entry["serve"] = srv
+            entry["serve_lazy"] = srv_lazy
+            print(f"  serve (full): cold info {srv['cold_info_ms']:.1f}ms | first func {srv['first_func_ms']}ms | "
+                  f"warm median {srv['warm_decompile_median_ms']}ms | {srv['serve_rss_mb']} MB RSS",
+                  flush=True)
+            print(f"  serve (lazy): cold info {srv_lazy['cold_info_ms']:.1f}ms | first func {srv_lazy['first_func_ms']}ms | "
+                  f"warm median {srv_lazy['warm_decompile_median_ms']}ms | {srv_lazy['serve_rss_mb']} MB RSS",
+                  flush=True)
 
         if idat_bin:
             if ida_workers == 1 or args.ida_single:

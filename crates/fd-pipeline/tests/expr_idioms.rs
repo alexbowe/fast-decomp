@@ -55,7 +55,7 @@ fn a_table_whose_first_bytes_are_text_is_a_global() {
     // Read 4 bytes at a time: a table, not the string "rB".
     let table = text(&session, &sink, "table_entry");
     assert!(!body(&table).contains("\"rB\""), "{table}");
-    assert!(body(&table).contains("*(uint32_u *)(g_"), "{table}");
+    assert!(body(&table).contains("((uint32_u *)g_"), "{table}");
     // A string returned is no table: its bytes are text and nothing reads them otherwise.
     let greeting = text(&session, &sink, "greeting");
     assert!(body(&greeting).contains("\"hello, world\""), "{greeting}");

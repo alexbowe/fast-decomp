@@ -747,6 +747,9 @@ impl Printer<'_> {
     }
 
     fn assign(&mut self, var: VarId, value: crate::ExprId) {
+        if self.try_compound_assign(var, value) {
+            return;
+        }
         self.var_name(var);
         self.out.push_str(" = ");
         // A pointer variable takes a pointer.
@@ -755,6 +758,125 @@ impl Printer<'_> {
         }
         let want = self.assign_want(var);
         self.expr(value, want, Ctx::NONE);
+    }
+
+    /// Prints `var <op>= rhs` when `value` is a scalar self-update on `var` whose C compound
+    /// assignment has identical wrapping semantics under `-fwrapv -fno-strict-aliasing`.
+    fn try_compound_assign(&mut self, var: VarId, value: crate::ExprId) -> bool {
+        let ast = self.ast;
+        let v = ast.vars[var];
+        let bits = v.ty.bits();
+        let Expr::Op { op, sub, args, .. } = ast.expr(value) else { return false };
+        if !sub.lane().is_scalar() || ast.ty(value).bits() != bits {
+            return false;
+        }
+        let is_self = |e: ExprId| matches!(ast.expr(e), Expr::Var(id) if id == var);
+
+        if v.class == VarClass::Float && matches!(bits, 32 | 64) {
+            let (sym, rhs) = match op {
+                Op::FAdd if is_self(args[0]) => (" += ", args[1]),
+                Op::FAdd if is_self(args[1]) => (" += ", args[0]),
+                Op::FSub if is_self(args[0]) => (" -= ", args[1]),
+                Op::FMul if is_self(args[0]) => (" *= ", args[1]),
+                Op::FMul if is_self(args[1]) => (" *= ", args[0]),
+                Op::FDiv if is_self(args[0]) => (" /= ", args[1]),
+                _ => return false,
+            };
+            self.var_name(var);
+            self.out.push_str(sym);
+            self.expr(rhs, Want::F, Ctx::NONE);
+            return true;
+        }
+
+        if !matches!(v.class, VarClass::Unsigned | VarClass::Signed) || !matches!(bits, 8 | 16 | 32 | 64) {
+            return false;
+        }
+
+        let small_neg = |e: ExprId| -> Option<u64> {
+            let Expr::Const(imm) = ast.expr(e) else { return None };
+            let shift = 64 - bits;
+            let signed = ((imm << shift) as i64) >> shift;
+            (-0x10000..0).contains(&signed).then_some(signed.unsigned_abs())
+        };
+
+        match op {
+            Op::Add if is_self(args[0]) || is_self(args[1]) => {
+                let rhs = if is_self(args[0]) { args[1] } else { args[0] };
+                self.var_name(var);
+                if let Some(mag) = small_neg(rhs) {
+                    self.out.push_str(" -= ");
+                    text::unsigned(self.out, mag, false);
+                } else {
+                    self.out.push_str(" += ");
+                    self.expr(rhs, Want::Int, Ctx::NONE);
+                }
+                true
+            }
+            Op::Sub if is_self(args[0]) => {
+                let rhs = args[1];
+                self.var_name(var);
+                if let Some(mag) = small_neg(rhs) {
+                    self.out.push_str(" += ");
+                    text::unsigned(self.out, mag, false);
+                } else {
+                    self.out.push_str(" -= ");
+                    self.expr(rhs, Want::Int, Ctx::NONE);
+                }
+                true
+            }
+            Op::Mul if is_self(args[0]) || is_self(args[1]) => {
+                let rhs = if is_self(args[0]) { args[1] } else { args[0] };
+                self.var_name(var);
+                self.out.push_str(" *= ");
+                self.expr(rhs, Want::Int, Ctx::NONE);
+                true
+            }
+            Op::And | Op::Or | Op::Xor if is_self(args[0]) || is_self(args[1]) => {
+                let rhs = if is_self(args[0]) { args[1] } else { args[0] };
+                let sym = match op {
+                    Op::And => " &= ",
+                    Op::Or => " |= ",
+                    _ => " ^= ",
+                };
+                self.var_name(var);
+                self.out.push_str(sym);
+                let prev = core::mem::replace(&mut self.bitwise, true);
+                self.expr(rhs, Want::Z, Ctx::NONE);
+                self.bitwise = prev;
+                true
+            }
+            Op::Shl if is_self(args[0]) => {
+                let Expr::Const(k) = ast.expr(args[1]) else { return false };
+                if k == 0 || k >= u64::from(bits) {
+                    return false;
+                }
+                self.var_name(var);
+                self.out.push_str(" <<= ");
+                text::dec(self.out, k);
+                true
+            }
+            Op::LShr if v.class == VarClass::Unsigned && is_self(args[0]) => {
+                let Expr::Const(k) = ast.expr(args[1]) else { return false };
+                if k == 0 || k >= u64::from(bits) {
+                    return false;
+                }
+                self.var_name(var);
+                self.out.push_str(" >>= ");
+                text::dec(self.out, k);
+                true
+            }
+            Op::AShr if v.class == VarClass::Signed && is_self(args[0]) => {
+                let Expr::Const(k) = ast.expr(args[1]) else { return false };
+                if k == 0 || k >= u64::from(bits) {
+                    return false;
+                }
+                self.var_name(var);
+                self.out.push_str(" >>= ");
+                text::dec(self.out, k);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `value` as a pointer of class `Pointer(pointee)`: as it is when it is a variable of that
@@ -884,10 +1006,7 @@ impl Printer<'_> {
                 if core::mem::replace(&mut any, true) {
                     self.out.push_str(", ");
                 }
-                self.var_name(var);
-                self.out.push_str(" = ");
-                let want = self.assign_want(var);
-                self.expr(value, want, Ctx::NONE);
+                self.assign(var, value);
             }
         }
     }

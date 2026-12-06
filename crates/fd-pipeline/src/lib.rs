@@ -83,6 +83,7 @@ pub use fd_classes;
 pub use fd_core::{Diagnostic, Va, prof};
 pub use fd_data;
 pub use fd_discover::FuncId;
+pub use fd_emit::PRELUDE;
 pub use fd_image::{Arch, Compiler, Format, Image, SectionKind, SymbolKind, Toolchain};
 pub use fd_libid;
 pub use fd_names;

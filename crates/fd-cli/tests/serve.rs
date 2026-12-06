@@ -534,3 +534,34 @@ fn every_request_of_agents_md_runs_on_the_corpus() {
         run_agents_session(&dir, name);
     }
 }
+
+#[test]
+fn lazy_serve_promotes_and_caches() {
+    let dir = scratch("lazy-cache");
+    let Some(_) = project_fixture(&dir) else { return };
+    let cache_dir = dir.join("cache");
+    let cache_arg = cache_dir.to_string_lossy().into_owned();
+
+    // First session: starts lazy, decompiles on demand, writes disk cache, then promotes via `analyze`.
+    let mut c = Client::start(&dir, &["serve", "prog", "--lazy", "--cache", &cache_arg, "--no-project"]);
+    let info = c.ok(r#"{"op":"info"}"#);
+    assert_eq!(str_of(&info, "mode"), "lazy");
+    let d1 = c.ok(r#"{"op":"decompile","function":"session_item","facts":false}"#);
+    assert!(d1.get("cache_hit").is_none());
+    let text1 = str_of(&d1, "text").to_string();
+    assert!(text1.contains("session_item"));
+
+    let promoted = c.ok(r#"{"op":"analyze"}"#);
+    assert_eq!(str_of(&promoted, "mode"), "full");
+    assert_eq!(promoted.get("promoted"), Some(&Json::Bool(true)));
+    let info2 = c.ok(r#"{"op":"info"}"#);
+    assert_eq!(str_of(&info2, "mode"), "full");
+    c.finish();
+
+    // Second session: restarts lazy with the same --cache dir and hits the on-disk cache.
+    let mut c2 = Client::start(&dir, &["serve", "prog", "--lazy", "--cache", &cache_arg, "--no-project"]);
+    let d2 = c2.ok(r#"{"op":"decompile","function":"session_item","facts":false}"#);
+    assert_eq!(d2.get("cache_hit"), Some(&Json::Bool(true)));
+    assert_eq!(str_of(&d2, "text"), text1);
+    c2.finish();
+}
