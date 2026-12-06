@@ -200,7 +200,9 @@ pub(crate) fn is_reserved(name: &str) -> bool {
     let exact = EXACT.get_or_init(|| {
         let mut all: Vec<&'static str> = WORDS.to_vec();
         all.extend(fd_x86::ISA.regs.iter().map(|reg| reg.name));
+        all.extend(fd_arm64::ISA.regs.iter().map(|reg| reg.name));
         all.sort_unstable();
+        all.dedup();
         all
     });
     let family_like = name.ends_with(|c: char| c.is_ascii_digit()) || name.ends_with("_w");
@@ -240,6 +242,19 @@ impl Mnemonics {
                     continue;
                 }
                 let va = func.inst_va(inst);
+                if image.arch() == fd_image::Arch::Aarch64 {
+                    let bytes = match image.bytes_at(va.0, 4) {
+                        Bytes::Mapped(bytes) => bytes,
+                        _ => continue,
+                    };
+                    let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let ins = fd_arm64::decode(w, va.0);
+                    let start = self.text.len() as u32;
+                    fd_arm64::format_inst(ins, &mut self.text);
+                    let end = self.text.len() as u32;
+                    self.sites.push((va, start, end));
+                    continue;
+                }
                 let bytes = match image.bytes_at(va.0, 15) {
                     Bytes::Mapped(bytes) => bytes,
                     _ => match image.bytes_from(va.0) {
@@ -361,6 +376,11 @@ impl fd_emit::Names for EmitNames<'_> {
             .names
             .import_slot(va)
             .or_else(|| self.image.import_by_stub(va.0).map(crate::names::ImportName::of))?;
+        // A Mach-O `__cfstring` literal's `+0` (`isa`) field is bound to
+        // `___CFConstantStringClassReference`; let `data_name` print the `cfstr_*` literal name.
+        if import.name == "___CFConstantStringClassReference" && self.names.data_ident(va).is_some() {
+            return None;
+        }
         self.names.import_ident(import)
     }
 

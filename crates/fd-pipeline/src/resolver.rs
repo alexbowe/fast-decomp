@@ -22,15 +22,38 @@ use std::cell::RefCell;
 use fd_core::{BlockEnd, FuncGraph, Va};
 use fd_discover::{FuncId, Program};
 use fd_image::Image;
-use fd_ir::{AbiDesc, RegId, RegSet};
+use fd_ir::{AbiDesc, IsaDesc, RegId, RegSet};
 use fd_libdata::{ArgRuleKind, Library, Prototype, Scalar, Type, TypeId, TypeTable};
-use fd_x86::regs::{R10, R11, RAX, RCX, STATUS_FLAG_SET};
+use fd_x86::regs::{R10, R11, RAX, RCX};
 use fd_x86::{CallResolver, CallSpec};
 use rustc_hash::FxHashMap;
 
 use crate::fixpoint::Assume;
 use crate::schedule::Pass;
 use crate::worker::Callees;
+
+/// Whether `abi` is an AArch64 ABI (as opposed to x86-64).
+#[inline]
+pub(crate) fn is_arm64_abi(abi: &AbiDesc) -> bool {
+    abi.link.is_some()
+}
+
+/// The ISA descriptor matching `abi`.
+#[inline]
+pub(crate) fn isa_for_abi(abi: &AbiDesc) -> &'static IsaDesc {
+    if is_arm64_abi(abi) { &fd_arm64::ISA } else { &fd_x86::ISA }
+}
+
+/// Default call write/clobber sets for `abi`.
+#[inline]
+pub(crate) fn call_sets_for_abi(abi: &AbiDesc) -> (RegSet, RegSet) {
+    if is_arm64_abi(abi) { fd_arm64::call_sets(abi) } else { fd_x86::call_sets(abi) }
+}
+
+#[inline]
+fn status_flags_for_abi(abi: &AbiDesc) -> RegSet {
+    if is_arm64_abi(abi) { fd_arm64::regs::STATUS_FLAG_SET } else { fd_x86::regs::STATUS_FLAG_SET }
+}
 
 /// One import's call facts.
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +91,9 @@ pub struct ImportSpecs {
     recognised: Vec<(FuncId, u32)>,
     /// Functions of the image recognised as runtime helpers, sorted by function.
     helpers: Vec<(FuncId, ImportSpec)>,
+    /// Objective-C selector stubs (`_objc_msgSend$<sel>`): `(func, summary, reads_start, reads_len)`,
+    /// sorted by `FuncId`. Each stub overwrites `x1` with `@selector(<sel>)`, so callers never pass `x1`.
+    objc_stubs: Vec<(FuncId, Summary, u32, u32)>,
     params: Vec<ProtoParam>,
     reads: Vec<RegId>,
     ctypes: Vec<CType>,
@@ -77,7 +103,7 @@ pub struct ImportSpecs {
 
 /// Runtime helpers with their own register conventions, by import name: (name, reads, clobbers
 /// besides the status flags, noreturn). Everything else is preserved and nothing is written.
-const HELPERS: &[(&str, &[RegId], &[RegId], bool)] = &[
+const HELPERS_X86: &[(&str, &[RegId], &[RegId], bool)] = &[
     // Stack probes: the size in `rax`; MSVC's uses `r10` and `r11`, mingw's saves what it uses.
     ("__chkstk", &[RAX], &[R10, R11], false),
     ("___chkstk_ms", &[RAX], &[R10, R11], false),
@@ -87,15 +113,25 @@ const HELPERS: &[(&str, &[RegId], &[RegId], bool)] = &[
     // MSVC's cookie check: the cookie in `rcx`, which it rotates; it fails into a noreturn report.
     ("__security_check_cookie", &[RCX], &[RCX], false),
     ("__stack_chk_fail", &[], &[], true),
+    ("___stack_chk_fail", &[], &[], true),
+];
+
+const HELPERS_ARM64: &[(&str, &[RegId], &[RegId], bool)] = &[
+    // macOS arm64 stack probe: size in `x9`, preserves all argument & callee-saved registers.
+    ("___chkstk_darwin", &[fd_arm64::regs::X9], &[], false),
+    ("__chkstk_darwin", &[fd_arm64::regs::X9], &[], false),
+    ("___stack_chk_fail", &[], &[], true),
+    ("__stack_chk_fail", &[], &[], true),
 ];
 
 impl ImportSpecs {
     pub fn build(image: &Image, library: Option<&'static Library>, abi: &AbiDesc) -> ImportSpecs {
         let mut out = ImportSpecs::default();
-        let (dflt_writes, dflt_clobbers) = fd_x86::call_sets(abi);
+        let (dflt_writes, dflt_clobbers) = call_sets_for_abi(abi);
+        let helpers = if is_arm64_abi(abi) { HELPERS_ARM64 } else { HELPERS_X86 };
         for import in image.imports() {
             let name = import.name.strip_prefix("__imp_").unwrap_or(import.name);
-            let helper = HELPERS.iter().find(|h| h.0 == name);
+            let helper = helpers.iter().find(|h| h.0 == name);
             let spec = if let Some(helper) = helper {
                 Some(out.helper_spec(helper, abi))
             } else {
@@ -134,7 +170,7 @@ impl ImportSpecs {
             self.params.push(ProtoParam { loc: Loc::Reg(reg), bits: 64, class: ValueClass::Int, name: "" });
         }
         let params = (params_start, self.params.len() as u32 - params_start);
-        let mut clobbers = RegSet::from_regs(clobbers).union(STATUS_FLAG_SET);
+        let mut clobbers = RegSet::from_regs(clobbers).union(status_flags_for_abi(abi));
         if noreturn {
             clobbers = abi.call_clobbers;
         }
@@ -164,7 +200,10 @@ impl ImportSpecs {
     /// touches nothing but `rcx` and the flags (the failing one ends in `__report_gsfailure`,
     /// whose `TerminateProcess` of the current process the summary cannot know does not return).
     pub fn recognise_helpers(&mut self, program: &Program, cookie_checks: &[Va], abi: &AbiDesc) {
-        let Some(helper) = HELPERS.iter().find(|h| h.0 == "__security_check_cookie") else { return };
+        if is_arm64_abi(abi) {
+            return;
+        }
+        let Some(helper) = HELPERS_X86.iter().find(|h| h.0 == "__security_check_cookie") else { return };
         for &va in cookie_checks {
             if let Some(id) = program.function_at(va)
                 && program.function(id).thunk_import().is_none()
@@ -179,6 +218,45 @@ impl ImportSpecs {
     fn helper_of(&self, id: FuncId) -> Option<&ImportSpec> {
         let at = self.helpers.binary_search_by_key(&id, |h| h.0).ok()?;
         Some(&self.helpers[at].1)
+    }
+
+    /// Registers Objective-C selector stubs (`_objc_msgSend$<sel>`).
+    ///
+    /// Each stub loads `@selector(<sel>)` into `x1` before jumping to `objc_msgSend`, so callers
+    /// never pass `x1`. A selector with `k` colons accepts at most `self` (`x0`) plus `k` integer
+    /// (`x2..`) and/or vector (`v0..`) arguments; 0-colon selectors read only `x0`.
+    pub(crate) fn recognise_objc_stubs(&mut self, abi: &AbiDesc, stubs: &[(FuncId, String)]) {
+        if stubs.is_empty() || !is_arm64_abi(abi) {
+            return;
+        }
+        let (writes, clobbers) = call_sets_for_abi(abi);
+        for (id, sel) in stubs {
+            let colons = sel.bytes().filter(|&b| b == b':').count();
+            let start = self.reads.len() as u32;
+            self.reads.push(abi.int_args[0]); // x0 = self
+            if colons > 0 {
+                let int_end = (2 + colons).min(abi.int_args.len());
+                self.reads.extend_from_slice(&abi.int_args[2..int_end]);
+                let vec_end = colons.min(abi.vec_args.len());
+                self.reads.extend_from_slice(&abi.vec_args[..vec_end]);
+            }
+            let len = self.reads.len() as u32 - start;
+            let reads = RegSet::from_regs(&self.reads[start as usize..(start + len) as usize]);
+            let summary =
+                Summary { reads, writes, clobbers, noreturn: false, known: false, ..Summary::default() };
+            self.objc_stubs.push((*id, summary, start, len));
+        }
+        self.objc_stubs.sort_unstable_by_key(|s| s.0);
+    }
+
+    fn objc_stub_index(&self, id: FuncId) -> Option<u32> {
+        self.objc_stubs.binary_search_by_key(&id, |s| s.0).ok().map(|i| i as u32)
+    }
+
+    fn objc_stub_at(&self, index: u32) -> Option<(&Summary, &[RegId])> {
+        let (_, summary, start, len) = self.objc_stubs.get(index as usize)?;
+        let reads = self.reads.get(*start as usize..(start + len) as usize)?;
+        Some((summary, reads))
     }
 
     /// Places a prototype on the ABI; `None` when a parameter or the result cannot be classified
@@ -239,13 +317,16 @@ impl ImportSpecs {
         }
         if proto.variadic {
             // Every further candidate register may carry an argument; System V passes the number
-            // of vector registers used in `al`.
-            let int_from = ints.min(abi.int_args.len());
-            let vec_from = vecs.min(abi.vec_args.len());
-            self.reads.extend_from_slice(&abi.int_args[int_from..]);
-            self.reads.extend_from_slice(&abi.vec_args[vec_from..]);
-            if !abi.args_share_positions {
-                self.reads.push(RAX);
+            // of vector registers used in `al`. On Darwin ARM64 (`!variadic_in_regs`), anonymous
+            // variadic arguments are always passed on the stack.
+            if abi.variadic_in_regs {
+                let int_from = ints.min(abi.int_args.len());
+                let vec_from = vecs.min(abi.vec_args.len());
+                self.reads.extend_from_slice(&abi.int_args[int_from..]);
+                self.reads.extend_from_slice(&abi.vec_args[vec_from..]);
+            }
+            if let Some(al) = abi.variadic_vec_count_reg {
+                self.reads.push(al);
             }
         }
         let result = match types.get(proto.ret) {
@@ -393,7 +474,7 @@ impl ImportSpecs {
     ) -> Vec<(FuncId, u32)> {
         let Some(library) = library else { return Vec::new() };
         let mut out = Vec::new();
-        let dflt = fd_x86::call_sets(abi);
+        let dflt = call_sets_for_abi(abi);
         let mut exports: Vec<u64> = image.exports().filter_map(|e| e.va).collect();
         exports.sort_unstable();
         for f in program.functions() {
@@ -474,7 +555,7 @@ impl ImportSpecs {
             (0..16)
                 .filter(|k| mask & (1 << k) != 0)
                 .filter_map(|k| ParamShape::slot_reg(abi, k))
-                .map(|r| fd_x86::ISA.reg_name(r).to_string())
+                .map(|r| isa_for_abi(abi).reg_name(r).to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -533,6 +614,7 @@ pub(crate) struct ResolverBuffers {
 enum Memo {
     Import(u32),
     Helper(FuncId),
+    ObjcStub(u32),
     Function(FuncId),
     /// `ResolverBuffers::opaque[.0]`.
     Opaque(u32),
@@ -580,7 +662,7 @@ impl ResolverBuffers {
         let schedule = callees.schedule;
         let component = schedule.component_of(id);
         let unit = schedule.unit_of(id);
-        let opaque = opaque_summary(&fd_x86::ISA, abi);
+        let opaque = opaque_summary(isa_for_abi(abi), abi);
         let assume = callees.rounds.map_or(Assume::Opaque, |r| r.assume(schedule, id, callees.pass));
         let published = |g: FuncId| callees.summaries[g.index()].get().filter(|s| s.known);
         let add_direct = |g: FuncId, this: &mut ResolverBuffers| {
@@ -684,6 +766,10 @@ impl<'a> Resolver<'a> {
         match memo {
             Memo::Import(import) => self.imports.get(import).map_or(Target::Unknown, Target::Import),
             Memo::Helper(id) => self.imports.helper_of(id).map_or(Target::Unknown, Target::Import),
+            Memo::ObjcStub(at) => match self.imports.objc_stub_at(at) {
+                Some((summary, reads)) => Target::Opaque(summary, reads),
+                None => Target::Unknown,
+            },
             Memo::Function(id) => {
                 match self.callees.and_then(|c| match c.overrides.binary_search_by_key(&id, |o| o.0) {
                     Ok(at) => Some(&c.overrides[at].1),
@@ -705,6 +791,12 @@ impl<'a> Resolver<'a> {
     }
 
     fn classify(&self, site: Va, target: Option<Va>, tail: bool) -> Memo {
+        if let Some(target) = target
+            && let Some(id) = self.program.function_at(target)
+            && let Some(at) = self.imports.objc_stub_index(id)
+        {
+            return Memo::ObjcStub(at);
+        }
         if let Some(import) = self.program.import_at(site) {
             return Memo::Import(import);
         }
@@ -765,6 +857,17 @@ impl CallResolver for Resolver<'_> {
     }
 }
 
+impl fd_arm64::CallResolver for Resolver<'_> {
+    fn resolve(&self, site: Va, target: Option<Va>, tail: bool) -> Option<fd_arm64::CallSpec<'_>> {
+        <Self as CallResolver>::resolve(self, site, target, tail).map(|s| fd_arm64::CallSpec {
+            reads: s.reads,
+            writes: s.writes,
+            clobbers: s.clobbers,
+            noreturn: s.noreturn,
+        })
+    }
+}
+
 impl TypeFacts for Resolver<'_> {
     fn call_types(&self, site: Va, target: Option<Va>) -> Option<ProtoTypes<'_>> {
         match self.target(site, target, false) {
@@ -788,7 +891,7 @@ impl CalleeFacts for Resolver<'_> {
                 let mut proto = self.imports.proto(spec);
                 if !spec.lift {
                     // The call was lifted with the defaults.
-                    let (writes, clobbers) = fd_x86::call_sets(self.abi);
+                    let (writes, clobbers) = call_sets_for_abi(self.abi);
                     proto.writes = writes;
                     proto.clobbers = clobbers;
                     proto.reads =

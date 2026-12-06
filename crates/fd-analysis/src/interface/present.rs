@@ -945,6 +945,7 @@ fn call_args(
                     untouched,
                     fixed,
                     true,
+                    None,
                     out,
                     s,
                     &mut likely_slots,
@@ -991,6 +992,7 @@ fn call_args(
                             untouched,
                             fixed,
                             true,
+                            None,
                             out,
                             s,
                             &mut likely_slots,
@@ -1096,6 +1098,10 @@ fn call_args(
                     }
                 }
             }
+            let known_reads = match callee {
+                Callee::Summary(sum, _) | Callee::Opaque(sum) => Some(sum.reads),
+                _ => None,
+            };
             prefix(
                 func,
                 cfg,
@@ -1105,6 +1111,7 @@ fn call_args(
                 untouched,
                 (0, 0),
                 false,
+                known_reads,
                 out,
                 s,
                 &mut likely_slots,
@@ -1376,7 +1383,10 @@ pub(crate) fn place_variadic(
         .max()
         .unwrap_or(0);
     for &class in classes {
-        let reg = if abi.args_share_positions {
+        let reg = if !abi.variadic_in_regs {
+            // Darwin ARM64: all anonymous variadic arguments are passed on the stack.
+            None
+        } else if abi.args_share_positions {
             // Win64: by position; a variadic `double` is also passed in the integer register.
             let reg = abi.int_args.get(ints).copied();
             ints += 1;
@@ -1415,6 +1425,7 @@ fn prefix(
     untouched: RegSet,
     fixed: (usize, usize),
     variadic: bool,
+    known_reads: Option<RegSet>,
     out: &mut Interface,
     s: &mut PresentScratch,
     semantic: &mut RegSet,
@@ -1422,10 +1433,11 @@ fn prefix(
 ) {
     // System V: a variadic callee gets in `al` the number of vector registers the call passes;
     // a constant there bounds the vector arguments.
-    let vec_limit = match (variadic, abi.args_share_positions, abi.int_results.first()) {
-        (true, false, Some(&al)) => snapshot_value(func, inst, al)
+    let vec_limit = match (variadic, abi.variadic_vec_count_reg) {
+        (true, Some(al)) => snapshot_value(func, inst, al)
             .and_then(|v| func.const_u64(v))
             .map_or(abi.vec_args.len(), |n| ((n & 0xff) as usize).min(abi.vec_args.len())),
+        (true, None) if !abi.variadic_in_regs => fixed.1,
         _ => abi.vec_args.len(),
     };
     // The function's own passed-on parameters (`InterfaceContext::extra_params`), still in their
@@ -1457,6 +1469,9 @@ fn prefix(
         })
     };
     let mut push = |reg: RegId, out: &mut Interface, walk: &mut Walk| {
+        if known_reads.is_some_and(|r| !r.contains(reg)) {
+            return;
+        }
         // What a call left in a register it clobbers is no argument (premise P1): a position
         // inside the list that holds it passes nothing.
         let value = snapshot_value(func, inst, reg).filter(|&v| !is_clobber_of(func, v, reg));
@@ -2792,7 +2807,8 @@ fn params(
             maybe &= !(1 << k);
         }
         out.variadic = true;
-        out.al_guarded = !abi.args_share_positions && al_guarded(func, cfg, abi, &entry_values[ints..slots]);
+        out.al_guarded =
+            abi.variadic_vec_count_reg.is_some() && al_guarded(func, cfg, abi, &entry_values[ints..slots]);
     }
     // Present: up to the last used slot of each sequence (Win64: of the positions). A slot is
     // `likely` when no proven used slot lies at or above it.
@@ -3002,7 +3018,7 @@ fn widths(_func: &Function, abi: &AbiDesc, bits: &[u128; 16]) -> [Width; 16] {
 /// byte of the first integer result register) is not zero: the System V `va_start` prologue,
 /// `test al, al; je skip; movaps [save], xmm0; …`.
 fn al_guarded(func: &Function, cfg: &Cfg, abi: &AbiDesc, entries: &[Option<Inst>]) -> bool {
-    let Some(&al) = abi.int_results.first() else { return false };
+    let Some(al) = abi.variadic_vec_count_reg else { return false };
     let is_al = |v: Inst| {
         let data = func.inst(v);
         let source = match data.op {

@@ -429,6 +429,91 @@ impl NameTable {
         }
     }
 
+    /// Gives stripped Objective-C methods (`-[Class sel:]`, `+[Class sel:]`), selector stubs
+    /// (`_objc_msgSend$sel`), and runtime data globals (`cfstr_*`, `selRef_*`, `classRef_*`,
+    /// `superRef_*`, `protoRef_*`, `OBJC_CLASS_*`, `OBJC_IVAR_*`) names recovered from Mach-O
+    /// Objective-C runtime sections.
+    pub(crate) fn add_objc(&mut self, objc: &crate::objc::ObjcMetadata) {
+        if objc.stubs.is_empty() && objc.methods.is_empty() && objc.data.is_empty() {
+            return;
+        }
+        let mut demangler = Demangler::new();
+        let mut insert_one = |id: FuncId, display: &str, replace_import: bool| {
+            let Some(&(cur_rec, cur_src)) = self.functions.get(id.index()) else { return };
+            let can_replace = if replace_import {
+                cur_src.is_none() || cur_src == Some(NameSource::Import)
+            } else {
+                cur_rec == NONE && cur_src.is_none()
+            };
+            if !can_replace {
+                return;
+            }
+            let n = demangler.demangle(display, Format::MachO);
+            let mut candidate = unreserved(n.ident.to_string());
+            if !self.taken.insert(hash_str(&candidate)) {
+                let mut k = 2;
+                loop {
+                    let next = unreserved(format!("{candidate}_{k}"));
+                    if self.taken.insert(hash_str(&next)) {
+                        candidate = next;
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            let raw = self.push_text(display);
+            let full = if n.full == display { raw } else { self.push_text(n.full) };
+            let short = if n.short == n.full { full } else { self.push_text(n.short) };
+            let ident = self.push_text(&candidate);
+            let record = self.records.len() as u32;
+            self.records.push(Record { raw, full, short, ident, scheme: n.scheme, kind: n.kind });
+            self.functions[id.index()] = (record, Some(NameSource::Vtable));
+        };
+        for (id, sel) in &objc.stubs {
+            let display = format!("_objc_msgSend${sel}");
+            insert_one(*id, &display, true);
+        }
+        for (id, name) in &objc.methods {
+            insert_one(*id, name, false);
+        }
+        if !objc.data.is_empty() {
+            let mut added = false;
+            for (va, display, ident_stem) in &objc.data {
+                if self.debug_data.binary_search_by_key(va, |e| e.0).is_ok() {
+                    continue;
+                }
+                let mut candidate = unreserved(ident_stem.clone());
+                if !self.taken.insert(hash_str(&candidate)) {
+                    let mut k = 2;
+                    loop {
+                        let next = unreserved(format!("{candidate}_{k}"));
+                        if self.taken.insert(hash_str(&next)) {
+                            candidate = next;
+                            break;
+                        }
+                        k += 1;
+                    }
+                }
+                let raw = self.push_text(display);
+                let ident = self.push_text(&candidate);
+                let record = self.records.len() as u32;
+                self.records.push(Record {
+                    raw,
+                    full: raw,
+                    short: raw,
+                    ident,
+                    scheme: Scheme::Plain,
+                    kind: Kind::empty(),
+                });
+                self.debug_data.push((*va, record));
+                added = true;
+            }
+            if added {
+                self.debug_data.sort_unstable_by_key(|e| e.0);
+            }
+        }
+    }
+
     /// Gives the functions that have no name of their own the names their reporter calls give
     /// them (`docs/internals/NAMES.md`, "Names from strings"), replacing the class model's slot name
     /// (`Control::vf91` becomes `Control::get_minimum_size`); an identifier already taken gets
@@ -1067,8 +1152,13 @@ impl<'s> Names<'s> {
         self.image.import_by_slot(va.0).map(ImportName::of)
     }
 
+    fn debug_data_record(&self, va: Va) -> Option<u32> {
+        let i = self.table.debug_data.binary_search_by_key(&va.0, |e| e.0).ok()?;
+        self.table.debug_data.get(i).map(|&(_, record)| record)
+    }
+
     /// The raw name of the data object that starts exactly at `va`: a symbol, else a name from
-    /// the debug information.
+    /// the debug information or Objective-C metadata.
     pub fn data(&self, va: Va) -> Option<&'s str> {
         if let Some(user) = self.user_data(va) {
             return Some(user.raw);
@@ -1076,8 +1166,7 @@ impl<'s> Names<'s> {
         if let Some(symbol) = self.image.symbols_at(va.0).find(|symbol| symbol.kind == SymbolKind::Object) {
             return Some(symbol.name);
         }
-        let i = self.table.debug_data.binary_search_by_key(&va.0, |e| e.0).ok()?;
-        let &(_, record) = self.table.debug_data.get(i)?;
+        let record = self.debug_data_record(va)?;
         self.table.forms(record).map(|f| f.raw)
     }
 
@@ -1086,15 +1175,21 @@ impl<'s> Names<'s> {
         if let Some(user) = self.user_data(va) {
             return Some(user.ident);
         }
-        let raw = self.data(va)?;
+        if let Some(symbol) = self.image.symbols_at(va.0).find(|symbol| symbol.kind == SymbolKind::Object) {
+            if let Some(ident) = self.table.override_at(va.0) {
+                return Some(ident);
+            }
+            return self.forms(symbol.name).map(|f| f.ident);
+        }
+        let record = self.debug_data_record(va)?;
         if let Some(ident) = self.table.override_at(va.0) {
             return Some(ident);
         }
-        self.forms(raw).map(|f| f.ident)
+        self.table.forms(record).map(|f| f.ident)
     }
 
     /// The forms of the name of the symbol at `va` that is not a function's (an object's
-    /// first), else of the debug information's data name there.
+    /// first), else of the debug information's or Objective-C metadata's data name there.
     pub fn symbol_forms(&self, va: Va) -> Option<NameForms<'s>> {
         if let Some(user) = self.user_data(va) {
             return Some(user);
@@ -1111,7 +1206,13 @@ impl<'s> Names<'s> {
                 }
                 Some(forms)
             }
-            None => self.data(va).and_then(|raw| self.forms(raw)),
+            None => self.debug_data_record(va).and_then(|record| {
+                let mut forms = self.table.forms(record)?;
+                if let Some(ident) = self.table.override_at(va.0) {
+                    forms.ident = ident;
+                }
+                Some(forms)
+            }),
         }
     }
 

@@ -489,3 +489,123 @@ fn delphi_class_names_are_sanitized() {
     assert!(d.delphi_class(b"1Invalid").is_none());
     assert!(d.delphi_class(b"Has Space").is_none());
 }
+
+#[test]
+fn swift_demangling() {
+    let mut d = Demangler::new();
+    let cases = [
+        (
+            "_$s10Foundation12NotificationV36_unconditionallyBridgeFromObjectiveCyACSo14NSNotificationCSgFZ",
+            "static Foundation.Notification._unconditionallyBridgeFromObjectiveC(NSNotification?) -> Foundation.Notification",
+            "Foundation.Notification._unconditionallyBridgeFromObjectiveC",
+            "Foundation__Notification__unconditionallyBridgeFromObjectiveC",
+            "function",
+        ),
+        (
+            "_$s10Foundation13URLComponentsV3url23resolvingAgainstBaseURLACSgAA0G0Vh_SbtcfC",
+            "Foundation.URLComponents.__allocating_init(url: __shared Foundation.URL, resolvingAgainstBaseURL: Swift.Bool) -> Foundation.URLComponents?",
+            "Foundation.URLComponents.__allocating_init",
+            "Foundation__URLComponents__allocating_init",
+            "function,ctor",
+        ),
+        (
+            "_$s7SwiftUI12_FrameLayoutV5width6height9alignmentAC12CoreGraphics7CGFloatVSg_AjA9AlignmentVtcfC",
+            "SwiftUI._FrameLayout.__allocating_init(width: CoreGraphics.CGFloat?, height: CoreGraphics.CGFloat?, alignment: SwiftUI.Alignment) -> SwiftUI._FrameLayout",
+            "SwiftUI._FrameLayout.__allocating_init",
+            "SwiftUI__FrameLayout__allocating_init",
+            "function,ctor",
+        ),
+        (
+            "_$s7SwiftUI13withAnimationyxAA0D0VSg_xyKXEtKlF",
+            "SwiftUI.withAnimation(SwiftUI.Animation?, () throws -> A) throws -> A",
+            "SwiftUI.withAnimation",
+            "SwiftUI__withAnimation",
+            "function",
+        ),
+        (
+            "_$s7SwiftUI14EnvironmentKeyP12_valuesEqualySb5ValueQz_AFtFZTq",
+            "method descriptor for static SwiftUI.EnvironmentKey._valuesEqual(A.Value, A.Value) -> Swift.Bool",
+            "SwiftUI.EnvironmentKey._valuesEqual.method_descriptor",
+            "SwiftUI__EnvironmentKey__valuesEqual__method_descriptor",
+            "function,typeinfo",
+        ),
+        (
+            "_$sScA15unownedExecutorScevgTj",
+            "dispatch thunk of Swift.Actor.unownedExecutor.getter : Swift.UnownedSerialExecutor",
+            "Swift.Actor.unownedExecutor.getter.dispatch_thunk",
+            "Swift__Actor__unownedExecutor__getter__dispatch_thunk",
+            "function,thunk",
+        ),
+        (
+            "_$sScM6sharedScMvgZ",
+            "static Swift.MainActor.shared.getter : Swift.MainActor",
+            "Swift.MainActor.shared.getter",
+            "Swift__MainActor__shared__getter",
+            "function",
+        ),
+        (
+            "_$s9SwiftData6SchemaC7VersionVyAESi_S2itcfC",
+            "SwiftData.Schema.Version.__allocating_init(Swift.Int, Swift.Int, Swift.Int) -> SwiftData.Schema.Version",
+            "SwiftData.Schema.Version.__allocating_init",
+            "SwiftData__Schema__Version__allocating_init",
+            "function,ctor",
+        ),
+        (
+            "_$sBi64_WV",
+            "value witness table for Builtin.Int64",
+            "Builtin.Int64.value_witness",
+            "Builtin__Int64__value_witness",
+            "vtable",
+        ),
+        (
+            "_$s10Calculator11AppDelegateC30applicationWillFinishLaunchingyy10Foundation12NotificationVF",
+            "Calculator.AppDelegate.applicationWillFinishLaunching(Foundation.Notification) -> ()",
+            "Calculator.AppDelegate.applicationWillFinishLaunching",
+            "Calculator__AppDelegate__applicationWillFinishLaunching",
+            "function",
+        ),
+        (
+            "_$s10Calculator11AppDelegateCMa",
+            "type metadata accessor for Calculator.AppDelegate",
+            "Calculator.AppDelegate.metadata_accessor",
+            "Calculator__AppDelegate__metadata_accessor",
+            "function,typeinfo",
+        ),
+        (
+            "$s4main3add1a1bS2i_SitF",
+            "main.add(a: Swift.Int, b: Swift.Int) -> Swift.Int",
+            "main.add",
+            "main__add",
+            "function",
+        ),
+        (
+            "_TtC10Calculator11AppDelegate",
+            "Calculator.AppDelegate",
+            "Calculator.AppDelegate",
+            "Calculator__AppDelegate",
+            "",
+        ),
+    ];
+    for (raw, full, short, ident, kind) in cases {
+        let n = d.demangle(raw, Format::MachO);
+        assert_eq!(n.scheme, Scheme::Swift, "{raw}");
+        assert_eq!((n.full, n.short, n.ident, kinds(n.kind).as_str()), (full, short, ident, kind), "{raw}");
+    }
+
+    // ObjC-bridged Swift class helper (`_Tt...`)
+    assert_eq!(
+        crate::swift::demangle_objc_class("_TtC10Calculator11AppDelegate").as_deref(),
+        Some("Calculator.AppDelegate")
+    );
+    assert_eq!(
+        crate::swift::demangle_objc_class("_TtCC4App15Outer5Inner").as_deref(),
+        Some("App1.Outer.Inner")
+    );
+    assert_eq!(crate::swift::demangle_objc_class("NSObject"), None);
+
+    // Malformed Swift inputs stay raw without panicking.
+    for bad in ["$s", "_$s", "$s999999999999999999999", "$sAA", "_$s10Foo", "_TtC", "_TtC9999"] {
+        let n = d.demangle(bad, Format::MachO);
+        assert_eq!(n.scheme, Scheme::Plain, "{bad}");
+    }
+}

@@ -40,11 +40,16 @@ pub fn check_summary(
             let head = args.len() - site_regs.len();
             // What the code an exit leads to may read: a tail callee its reads (a callee
             // without a summary: everything, `opaque_summary`), an unresolved jump's
-            // continuation every register its snapshot lists.
-            let continuation_reads = match op {
-                Op::TailCall => tail_callee_sets(func, abi, ctx, inst).0,
-                Op::IndirectJump => RegSet::from_regs(site_regs),
-                _ => RegSet::EMPTY,
+            // continuation every register its snapshot lists. For a tail call, a snapshot slot
+            // the callee neither reads nor passes back to the caller (because the callee
+            // clobbers it or does not return) is unobserved.
+            let (continuation_reads, tail_live_out) = match op {
+                Op::TailCall => {
+                    let (r, p, returns) = tail_callee_sets(func, abi, ctx, inst);
+                    (r, if returns { p } else { RegSet::EMPTY })
+                }
+                Op::IndirectJump => (RegSet::from_regs(site_regs), RegSet::EMPTY),
+                _ => (RegSet::EMPTY, RegSet::EMPTY),
             };
             for (i, &arg) in args.iter().enumerate() {
                 let data = func.inst(arg);
@@ -64,6 +69,12 @@ pub fn check_summary(
                             func.inst_va(inst)
                         ));
                     }
+                    continue;
+                }
+                if op == Op::TailCall
+                    && let Some(reg) = slot
+                    && !tail_live_out.contains(reg)
+                {
                     continue;
                 }
                 // A register's own entry value at a position of the callee's list it does not

@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,3 +56,4 @@ jobs:
         run: |
           ./target/release/fast-decomp --version
           ./target/release/fast-decomp --help >/dev/null
+          ./target/release/fast-decomp selfcheck crates/fd-image/tests/fixtures/macho-arm64

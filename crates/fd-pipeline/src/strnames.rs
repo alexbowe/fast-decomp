@@ -25,6 +25,9 @@ pub(crate) fn build(
     runs: &[fd_data::Run],
     compiler: fd_image::Compiler,
 ) -> StringNames {
+    if image.arch() != fd_image::Arch::X86_64 {
+        return StringNames::default();
+    }
     let convention = if image.abi() == Abi::Win64 { WIN64 } else { SYSV };
     let unique_min_calls = if compiler == fd_image::Compiler::Msvc { 2 } else { 1 };
     StringNames::build(&Input { view, runs, program, convention, unique_min_calls })

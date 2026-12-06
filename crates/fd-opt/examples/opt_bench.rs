@@ -108,6 +108,8 @@ static ABI: AbiDesc = AbiDesc {
     stack_align: 16,
     return_address_bytes: 8,
     link: None,
+    variadic_vec_count_reg: Some(RegId(0)),
+    variadic_in_regs: true,
     entry_values: &[],
 };
 

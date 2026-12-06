@@ -166,6 +166,8 @@ pub struct Session {
     pub(crate) discover_cpu: Option<Duration>,
     /// Call facts of the imports, and the prototypes of own functions named like library ones.
     pub(crate) imports: ImportSpecs,
+    /// Mach-O Objective-C runtime metadata (selector stubs and method names).
+    objc: crate::objc::ObjcMetadata,
     /// (function, index into `imports`' own prototypes), sorted by function.
     pub(crate) own_protos: Vec<(FuncId, u32)>,
     /// Entries of the functions that are `jmp rax` (`fd_discover::Thunk::JumpRax`), sorted: calls
@@ -253,11 +255,22 @@ impl Session {
             Some(compiler) => fd_image::Toolchain { compiler, evidence: "stated on the command line" },
             None => image.toolchain(),
         };
-        let (abi, library): (&'static AbiDesc, _) = match image.abi() {
-            Abi::Win64 => (&fd_x86::WIN64, Some(Library::for_abi(fd_libdata::Abi::Win64))),
-            Abi::SysV => (&fd_x86::SYSV, Some(Library::for_abi(fd_libdata::Abi::SysV))),
-            // Discovery refuses the architecture below; no x86 ABI applies.
-            Abi::Darwin => (&fd_x86::SYSV, None),
+        let (abi, library): (&'static AbiDesc, _) = match (image.arch(), image.abi()) {
+            (fd_image::Arch::X86_64, Abi::Win64) => {
+                (&fd_x86::WIN64, Some(Library::for_abi(fd_libdata::Abi::Win64)))
+            }
+            (fd_image::Arch::X86_64, Abi::SysV) => {
+                (&fd_x86::SYSV, Some(Library::for_abi(fd_libdata::Abi::SysV)))
+            }
+            (fd_image::Arch::X86_64, Abi::Darwin) => {
+                (&fd_x86::SYSV, Some(Library::for_abi(fd_libdata::Abi::DarwinArm64)))
+            }
+            (fd_image::Arch::Aarch64, Abi::Darwin) => {
+                (&fd_arm64::DARWIN, Some(Library::for_abi(fd_libdata::Abi::DarwinArm64)))
+            }
+            (fd_image::Arch::Aarch64, _) => {
+                (&fd_arm64::AAPCS64, Some(Library::for_abi(fd_libdata::Abi::SysV)))
+            }
         };
         let clock = Instant::now();
         let cpu_before = if fd_core::prof::enabled() { crate::sys::process_cpu_nanos() } else { None };
@@ -280,7 +293,7 @@ impl Session {
         let analysis = AnalysisFacts::new(&image, &program);
         let image_imports = image.imports().len();
         let mut debug_messages = debug.messages;
-        let libsig = if debug.info.is_some() {
+        let libsig = if debug.info.is_some() || image.arch() != fd_image::Arch::X86_64 {
             None
         } else {
             crate::libsig::recognize(
@@ -293,8 +306,10 @@ impl Session {
                 false,
             )
         };
+        let objc = crate::objc::ObjcMetadata::parse(&image, &program);
         let mut imports = ImportSpecs::build(&image, library, abi);
         imports.recognise_helpers(&program, analysis.cookie_checks(), abi);
+        imports.recognise_objc_stubs(abi, &objc.stubs);
         let own_protos = imports.own_prototypes(&program, &image, library, abi, libsig.as_ref());
         let through_rax: Vec<Va> = program
             .functions()
@@ -330,6 +345,7 @@ impl Session {
             discover_cpu,
             thunk_decls: (0..image_imports).map(|_| OnceLock::new()).collect(),
             imports,
+            objc,
             own_protos,
             through_rax,
             statics: OnceLock::new(),
@@ -454,6 +470,7 @@ impl Session {
             if let Some(bound) = &self.project {
                 table.add_user(&self.program, bound, &self.pool);
             }
+            table.add_objc(&self.objc);
             table
         })
     }
@@ -593,6 +610,13 @@ impl Session {
         self.abi
     }
 
+    pub fn isa(&self) -> &'static fd_ir::IsaDesc {
+        match self.image.arch() {
+            fd_image::Arch::X86_64 => &fd_x86::ISA,
+            fd_image::Arch::Aarch64 => &fd_arm64::ISA,
+        }
+    }
+
     /// The compiler family the image was built with and what says so (the image's marks, or
     /// `Options::compiler`).
     pub fn toolchain(&self) -> fd_image::Toolchain {
@@ -661,6 +685,7 @@ impl Session {
             if let Some(bound) = &self.project {
                 table.add_user(&self.program, bound, &self.pool);
             }
+            table.add_objc(&self.objc);
             table.add_derived(&self.program, self.class_index());
             let (from_sub, from_vtable) =
                 table.add_strings(&self.program, self.string_names(), self.class_index());
@@ -674,6 +699,10 @@ impl Session {
     /// vtables and RTTI and the code of the functions around them, on the session's pool.
     pub fn class_index(&self) -> &ClassIndex {
         self.class_index.get_or_init(|| {
+            if self.image.arch() != fd_image::Arch::X86_64 {
+                let _ = self.classes_time.set(Duration::ZERO);
+                return ClassIndex::default();
+            }
             let view = self.view();
             let statics = self.statics(&view);
             let clock = Instant::now();
@@ -840,7 +869,9 @@ impl Session {
                     statics.vtables =
                         fd_data::Vtables::find_with(view, fd_data::FindOptions { metadata: false });
                 }
-                fd_classes::add_code_evidence(view, &self.program, &self.image, &mut statics.vtables);
+                if self.image.arch() == fd_image::Arch::X86_64 {
+                    fd_classes::add_code_evidence(view, &self.program, &self.image, &mut statics.vtables);
+                }
                 statics
             });
             let _ = self.statics_time.set(clock.elapsed());

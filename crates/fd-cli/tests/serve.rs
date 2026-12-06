@@ -546,10 +546,10 @@ fn lazy_serve_promotes_and_caches() {
     let mut c = Client::start(&dir, &["serve", "prog", "--lazy", "--cache", &cache_arg, "--no-project"]);
     let info = c.ok(r#"{"op":"info"}"#);
     assert_eq!(str_of(&info, "mode"), "lazy");
-    let d1 = c.ok(r#"{"op":"decompile","function":"session_item","facts":false}"#);
+    let d1 = c.ok(r#"{"op":"decompile","function":"list_sum","facts":false}"#);
     assert!(d1.get("cache_hit").is_none());
     let text1 = str_of(&d1, "text").to_string();
-    assert!(text1.contains("session_item"));
+    assert!(text1.contains("list_sum"));
 
     let promoted = c.ok(r#"{"op":"analyze"}"#);
     assert_eq!(str_of(&promoted, "mode"), "full");
@@ -560,7 +560,7 @@ fn lazy_serve_promotes_and_caches() {
 
     // Second session: restarts lazy with the same --cache dir and hits the on-disk cache.
     let mut c2 = Client::start(&dir, &["serve", "prog", "--lazy", "--cache", &cache_arg, "--no-project"]);
-    let d2 = c2.ok(r#"{"op":"decompile","function":"session_item","facts":false}"#);
+    let d2 = c2.ok(r#"{"op":"decompile","function":"list_sum","facts":false}"#);
     assert_eq!(d2.get("cache_hit"), Some(&Json::Bool(true)));
     assert_eq!(str_of(&d2, "text"), text1);
     c2.finish();

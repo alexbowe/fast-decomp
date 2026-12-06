@@ -72,7 +72,9 @@ impl Lower<'_, '_> {
         let mut fits = true;
         while at != last {
             match self.ast.stmt(at) {
-                Stmt::Assign { var, value } if self.ast.vars[var].kind != VarKind::Temp => {
+                Stmt::Assign { var, value }
+                    if self.ast.vars[var].kind != VarKind::Temp && speculatable(self.ast, value) =>
+                {
                     copies.push((var, value))
                 }
                 _ => fits = false,
@@ -187,5 +189,20 @@ impl Lower<'_, '_> {
             }
             _ => false,
         }
+    }
+}
+
+/// Whether `expr` may run speculatively in front of the guard: no calls, no memory loads,
+/// no intrinsics, no trapping arithmetic, and no embedded assignments.
+fn speculatable(ast: &crate::Ast, expr: ExprId) -> bool {
+    let inner = |e: ExprId| e.is_none() || speculatable(ast, e);
+    match ast.expr(expr) {
+        Expr::Const(_) | Expr::ConstWide(_) | Expr::Var(_) | Expr::FrameAddr(_) | Expr::Undef(_) => true,
+        Expr::Op { op, args, .. } => {
+            !op.may_trap() && args[..crate::ast::op_arity(op).min(3)].iter().all(|&a| inner(a))
+        }
+        Expr::Not(a) => inner(a),
+        Expr::And(a, b) | Expr::Or(a, b) => inner(a) && inner(b),
+        Expr::Load(_) | Expr::Call(_) | Expr::Intrinsic { .. } | Expr::Seq { .. } => false,
     }
 }

@@ -5,13 +5,18 @@ use fd_analysis::Context;
 use fd_analysis::stack::{CanaryFacts, CanarySource, EscapeRule, StackContext};
 use fd_core::Va;
 use fd_discover::Program;
-use fd_image::{Abi, Image};
+use fd_image::{Abi, Arch, Image};
 use iced_x86::{Code, Decoder, DecoderOptions, Register};
 
-/// Functions a failed stack-protector check calls (gcc, clang, mingw: `__stack_chk_fail`; MSVC:
-/// `__security_check_cookie`, which ends in `__report_gsfailure`).
-const CHECK_FUNCTIONS: [&str; 4] =
-    ["__stack_chk_fail", "__stack_chk_fail_local", "__security_check_cookie", "__report_gsfailure"];
+/// Functions a failed stack-protector check calls (gcc, clang, mingw: `__stack_chk_fail`; Darwin:
+/// `___stack_chk_fail`; MSVC: `__security_check_cookie`, which ends in `__report_gsfailure`).
+const CHECK_FUNCTIONS: [&str; 5] = [
+    "__stack_chk_fail",
+    "___stack_chk_fail",
+    "__stack_chk_fail_local",
+    "__security_check_cookie",
+    "__report_gsfailure",
+];
 
 /// The image facts of [`fd_analysis::Context`], owned.
 #[derive(Debug, Default)]
@@ -26,8 +31,8 @@ pub(crate) struct AnalysisFacts {
 impl AnalysisFacts {
     pub(crate) fn new(image: &Image, program: &Program) -> AnalysisFacts {
         let mut sources = Vec::new();
-        // System V: the canary is `fs:0x28` (the thread control block's `stack_guard`).
-        if image.abi() == Abi::SysV {
+        // System V x86-64: the canary is `fs:0x28` (the thread control block's `stack_guard`).
+        if image.arch() == Arch::X86_64 && image.abi() == Abi::SysV {
             sources.push(CanarySource::Tls { base: fd_x86::regs::FS_BASE, offset: 0x28 });
         }
         if let Some(cookie) = image.security_cookie() {
@@ -35,12 +40,23 @@ impl AnalysisFacts {
         }
         for symbol in image.symbols() {
             let source = match symbol.name {
-                "__security_cookie" | "__stack_chk_guard" => CanarySource::Global(symbol.va),
+                "__security_cookie" | "__stack_chk_guard" | "___stack_chk_guard" => {
+                    CanarySource::Global(symbol.va)
+                }
                 ".refptr.__stack_chk_guard" => CanarySource::Indirect(symbol.va),
                 _ => continue,
             };
             if !sources.contains(&source) {
                 sources.push(source);
+            }
+        }
+        // Darwin arm64 / ELF PIC: `___stack_chk_guard` / `__stack_chk_guard` is an imported GOT slot.
+        for import in image.imports() {
+            if matches!(import.name, "__stack_chk_guard" | "___stack_chk_guard") && import.slot != 0 {
+                let source = CanarySource::Indirect(import.slot);
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
             }
         }
         let mut checks: Vec<Va> = image
@@ -59,7 +75,9 @@ impl AnalysisFacts {
         let mut cookie_checks = Vec::new();
         // A statically linked `__security_check_cookie` has no name. MSVC's (gs_support, amd64)
         // starts by comparing its argument with the cookie: `cmp rcx, [__security_cookie]`.
-        if let Some(cookie) = image.security_cookie() {
+        if image.arch() == Arch::X86_64
+            && let Some(cookie) = image.security_cookie()
+        {
             for function in program.functions() {
                 let entry = function.entry();
                 let Some(bytes) = image.bytes_from(entry.0) else { continue };

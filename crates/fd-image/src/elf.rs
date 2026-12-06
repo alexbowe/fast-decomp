@@ -23,6 +23,7 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const ET_CORE: u16 = 4;
 const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
@@ -94,6 +95,46 @@ const R_X86_64_GLOB_DAT: u32 = 6;
 const R_X86_64_JUMP_SLOT: u32 = 7;
 const R_X86_64_RELATIVE: u32 = 8;
 const R_X86_64_IRELATIVE: u32 = 37;
+
+const R_AARCH64_ABS64: u32 = 257;
+const R_AARCH64_COPY: u32 = 1024;
+const R_AARCH64_GLOB_DAT: u32 = 1025;
+const R_AARCH64_JUMP_SLOT: u32 = 1026;
+const R_AARCH64_RELATIVE: u32 = 1027;
+const R_AARCH64_IRELATIVE: u32 = 1032;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelocKind {
+    Abs64,
+    Copy,
+    GlobDat,
+    JumpSlot,
+    Relative,
+    IRelative,
+}
+
+fn classify_reloc(arch: Arch, raw: u32) -> Option<RelocKind> {
+    match arch {
+        Arch::X86_64 => match raw {
+            R_X86_64_64 => Some(RelocKind::Abs64),
+            R_X86_64_COPY => Some(RelocKind::Copy),
+            R_X86_64_GLOB_DAT => Some(RelocKind::GlobDat),
+            R_X86_64_JUMP_SLOT => Some(RelocKind::JumpSlot),
+            R_X86_64_RELATIVE => Some(RelocKind::Relative),
+            R_X86_64_IRELATIVE => Some(RelocKind::IRelative),
+            _ => None,
+        },
+        Arch::Aarch64 => match raw {
+            R_AARCH64_ABS64 => Some(RelocKind::Abs64),
+            R_AARCH64_COPY => Some(RelocKind::Copy),
+            R_AARCH64_GLOB_DAT => Some(RelocKind::GlobDat),
+            R_AARCH64_JUMP_SLOT => Some(RelocKind::JumpSlot),
+            R_AARCH64_RELATIVE => Some(RelocKind::Relative),
+            R_AARCH64_IRELATIVE => Some(RelocKind::IRelative),
+            _ => None,
+        },
+    }
+}
 
 const NT_GNU_BUILD_ID: u32 = 3;
 
@@ -218,8 +259,8 @@ struct Segments {
 pub(crate) fn load(data: &[u8]) -> Result<Builder<'_>, LoadError> {
     let header = read::slice(data, 0, EHDR_SIZE)
         .ok_or(LoadError::Malformed { what: "ELF header truncated", at: data.len() as u64 })?;
-    check_supported(header)?;
-    let mut b = Builder::new(data, Format::Elf, Arch::X86_64, Abi::SysV);
+    let arch = check_supported(header)?;
+    let mut b = Builder::new(data, Format::Elf, arch, Abi::SysV);
 
     let segments = load_segments(&mut b, header)?;
     let sections = load_sections(&mut b, header);
@@ -250,7 +291,7 @@ pub(crate) fn load(data: &[u8]) -> Result<Builder<'_>, LoadError> {
     Ok(b)
 }
 
-fn check_supported(header: &[u8]) -> Result<(), LoadError> {
+fn check_supported(header: &[u8]) -> Result<Arch, LoadError> {
     let unsupported = |found: String| Err(LoadError::Unsupported { found });
     let (class, encoding) = (header[4], header[5]);
     let machine_field =
@@ -262,14 +303,16 @@ fn check_supported(header: &[u8]) -> Result<(), LoadError> {
         (2, 2) => return unsupported(format!("big-endian ELF64 ({machine})")),
         _ => return Err(LoadError::Malformed { what: "invalid ELF class or data encoding", at: 4 }),
     }
-    if machine_field != EM_X86_64 {
-        return unsupported(format!("ELF64 for {machine}"));
-    }
+    let arch = match machine_field {
+        EM_X86_64 => Arch::X86_64,
+        EM_AARCH64 => Arch::Aarch64,
+        _ => return unsupported(format!("ELF64 for {machine}")),
+    };
     match le16(header, 16) {
-        ET_EXEC | ET_DYN => Ok(()),
-        ET_REL => unsupported("ELF64 x86-64 relocatable object (ET_REL), not a linked image".to_string()),
-        ET_CORE => unsupported("ELF64 x86-64 core dump (ET_CORE)".to_string()),
-        other => unsupported(format!("ELF64 x86-64 file of type {other:#x}")),
+        ET_EXEC | ET_DYN => Ok(arch),
+        ET_REL => unsupported(format!("ELF64 {machine} relocatable object (ET_REL), not a linked image")),
+        ET_CORE => unsupported(format!("ELF64 {machine} core dump (ET_CORE)")),
+        other => unsupported(format!("ELF64 {machine} file of type {other:#x}")),
     }
 }
 
@@ -720,16 +763,16 @@ fn load_rela(b: &mut Builder<'_>, table: Span, dynsym: SymTab, versions: &Versio
     }
     for rela in relocs {
         let (slot, info, addend) = (le64(rela, 0), le64(rela, 8), le64(rela, 16));
-        let (kind, symbol) = (info as u32, info >> 32);
-        match kind {
-            R_X86_64_RELATIVE => b.t.pointer_slots.push(PointerSlot { slot, target: addend }),
-            R_X86_64_IRELATIVE => {
+        let (raw_kind, symbol) = (info as u32, info >> 32);
+        match classify_reloc(b.t.arch, raw_kind) {
+            Some(RelocKind::Relative) => b.t.pointer_slots.push(PointerSlot { slot, target: addend }),
+            Some(RelocKind::IRelative) => {
                 b.t.ifunc_slots.push(PointerSlot { slot, target: addend });
                 if b.t.map.is_executable(addend) {
                     b.hint(addend, 0, HintSource::IfuncResolver, HintFlags::NONE);
                 }
             }
-            R_X86_64_64 | R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_COPY => {
+            Some(kind @ (RelocKind::Abs64 | RelocKind::GlobDat | RelocKind::JumpSlot | RelocKind::Copy)) => {
                 let sym = symbol
                     .checked_mul(SYM_SIZE as u64)
                     .filter(|&off| symbol != 0 && off < dynsym.syms.size)
@@ -745,7 +788,7 @@ fn load_rela(b: &mut Builder<'_>, table: Span, dynsym: SymTab, versions: &Versio
                 symbol_relocation(b, kind, slot, addend, symbol, &sym, dynsym, versions);
             }
             // TLS offsets and the rest patch values, not code or data pointers.
-            _ => {}
+            None => {}
         }
     }
 }
@@ -753,7 +796,7 @@ fn load_rela(b: &mut Builder<'_>, table: Span, dynsym: SymTab, versions: &Versio
 #[allow(clippy::too_many_arguments)]
 fn symbol_relocation(
     b: &mut Builder<'_>,
-    kind: u32,
+    kind: RelocKind,
     slot: u64,
     addend: u64,
     symbol: u64,
@@ -764,7 +807,7 @@ fn symbol_relocation(
     if sym.kind == STT_TLS {
         return;
     }
-    if kind == R_X86_64_64 && sym.is_defined() {
+    if kind == RelocKind::Abs64 && sym.is_defined() {
         // A pointer to a symbol of this image. Another module could interpose it; like every
         // static tool we take the local definition.
         b.t.pointer_slots.push(PointerSlot { slot, target: sym.value.wrapping_add(addend) });
@@ -775,7 +818,7 @@ fn symbol_relocation(
         return;
     };
     let mut row = ImportRow::new(Name::EMPTY, name, slot);
-    if kind == R_X86_64_64 {
+    if kind == RelocKind::Abs64 {
         row.addend = addend as i64;
     }
     if let Some((library, version)) = versions.of_symbol(b.data, symbol) {
@@ -785,7 +828,7 @@ fn symbol_relocation(
     if sym.bind == STB_WEAK {
         row.flags |= IMPORT_WEAK;
     }
-    if kind == R_X86_64_COPY {
+    if kind == RelocKind::Copy {
         row.flags |= IMPORT_COPY;
     } else if sym.is_defined() && sym.kind != STT_GNU_IFUNC {
         row.defined_at = sym.value;
@@ -881,6 +924,10 @@ fn load_symbols(b: &mut Builder<'_>, tab: SymTab, source: SymbolSource) {
 /// Entries that fail either test (the PLT0 header, IBT `.plt` entries, IRELATIVE entries) are not
 /// stubs.
 fn scan_plt(b: &mut Builder<'_>, section: VaRange) {
+    if b.t.arch == Arch::Aarch64 {
+        scan_plt_aarch64(b, section);
+        return;
+    }
     const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
     let Some(mapped) = b.t.map.tail(b.data, section.va) else { return };
     let len = usize::try_from(section.size).map_or(mapped.len(), |n| n.min(mapped.len()));
@@ -903,6 +950,60 @@ fn scan_plt(b: &mut Builder<'_>, section: VaRange) {
         if let Some(import) = b.t.import_index_by_slot(slot) {
             b.stub(section.va.wrapping_add(entry_off as u64), import);
         }
+    }
+}
+
+/// Finds the callable stubs of an AArch64 ELF PLT section (`.plt`, `.plt.got`, `.plt.sec`).
+///
+/// Entries are 16-byte (or 20/24-byte with `bti c`) sequences:
+/// `[bti c] adrp x16, page; ldr x17, [x16, #off]; [add x16, x16, #off;] br x17`
+/// (or `adrp x17; ldr x17, [x17, #off]; br x17`).
+fn scan_plt_aarch64(b: &mut Builder<'_>, section: VaRange) {
+    let Some(mapped) = b.t.map.tail(b.data, section.va) else { return };
+    let len = usize::try_from(section.size).map_or(mapped.len(), |n| n.min(mapped.len()));
+    let Some(bytes) = mapped.get(..len) else { return };
+    let mut at = 0usize;
+    while at + 12 <= bytes.len() {
+        let Some(w0) = read::u32(bytes, at as u64) else { break };
+        // `adrp Xd, label`: op=1 (bit 31), bits 28..24 = 10000
+        if (w0 & 0x9f00_0000) == 0x9000_0000 {
+            let rd = w0 & 0x1f;
+            let immlo = ((w0 >> 29) & 0x3) as u64;
+            let immhi = ((w0 >> 5) & 0x7ffff) as u64;
+            let imm21 = (immhi << 2) | immlo;
+            let disp = (((imm21 as i64) << 43) >> 43).wrapping_shl(12) as u64;
+            let adrp_va = section.va.wrapping_add(at as u64);
+            let page = (adrp_va & !0xfff).wrapping_add(disp);
+            let Some(w1) = read::u32(bytes, at as u64 + 4) else { break };
+            // `ldr Xt, [Xn, #uimm12*8]`: 0xf940_0000..0xf97f_ffff
+            if (w1 & 0xffc0_0000) == 0xf940_0000 && ((w1 >> 5) & 0x1f) == rd {
+                let rt = w1 & 0x1f;
+                let off = (((w1 >> 10) & 0xfff) as u64) << 3;
+                let w2 = read::u32(bytes, at as u64 + 8).unwrap_or(0);
+                let w3 = read::u32(bytes, at as u64 + 12).unwrap_or(0);
+                // `br Xn`: 0xd61f_0000 | (rn << 5) (or `braa`/`brab` with PAC)
+                let is_br = |w: u32| {
+                    ((w & 0xffff_fc1f) == 0xd61f_0000 && ((w >> 5) & 0x1f) == rt)
+                        || ((w & 0xfeff_f800) == 0xd61f_0800 && ((w >> 5) & 0x1f) == rt)
+                };
+                if is_br(w2) || (at + 16 <= bytes.len() && is_br(w3)) {
+                    let slot = page.wrapping_add(off);
+                    if let Some(import) = b.t.import_index_by_slot(slot) {
+                        // Include a leading `bti` hint (`0xd503_241f` masked by `0xffff_ff3f`) as the entry VA.
+                        let entry_off = if at >= 4
+                            && read::u32(bytes, at as u64 - 4)
+                                .is_some_and(|w| (w & 0xffff_ff3f) == 0xd503_241f)
+                        {
+                            at - 4
+                        } else {
+                            at
+                        };
+                        b.stub(section.va.wrapping_add(entry_off as u64), import);
+                    }
+                }
+            }
+        }
+        at += 4;
     }
 }
 
@@ -1285,5 +1386,54 @@ mod tests {
         let versions = parse_versions(&mut b, &d, dynsym);
         assert_eq!(b.t.warnings.iter().map(|w| w.what).collect::<Vec<_>>(), ["invalid version-need chain"]);
         assert_eq!(versions.needs.len(), 2);
+    }
+
+    #[test]
+    fn aarch64_plt_and_bti_stubs() {
+        // Two PLT stubs at 0x1000:
+        // 1) Classic 16-byte AArch64 PLT stub at 0x1000 targeting GOT slot 0x3010:
+        //    adrp x16, #0x2000 (page 0x3000) ; 0xd000_0010 (immlo=2, immhi=0) -> page delta +2
+        //    ldr  x17, [x16, #0x10]          ; 0xf940_0a11 (imm12=2 -> 16)
+        //    add  x16, x16, #0x10            ; 0x9100_4210
+        //    br   x17                        ; 0xd61f_0220
+        // 2) BTI-protected 20-byte stub at 0x1010 targeting GOT slot 0x3018:
+        //    bti  c                          ; 0xd503_245f
+        //    adrp x16, #0x2000 (page 0x3000) ; 0xd000_0010
+        //    ldr  x17, [x16, #0x18]          ; 0xf940_0e11 (imm12=3 -> 24)
+        //    add  x16, x16, #0x18            ; 0x9100_6210
+        //    br   x17                        ; 0xd61f_0220
+        let words: [u32; 9] = [
+            0xd000_0010,
+            0xf940_0a11,
+            0x9100_4210,
+            0xd61f_0220,
+            0xd503_245f,
+            0xd000_0010,
+            0xf940_0e11,
+            0x9100_6210,
+            0xd61f_0220,
+        ];
+        let mut data = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            data.extend(w.to_le_bytes());
+        }
+        let mut b = Builder::new(&data, Format::Elf, Arch::Aarch64, Abi::SysV);
+        b.set_mappings(vec![map(0x1000, data.len() as u64, 0, data.len() as u64, Perm::R.union(Perm::X))]);
+        b.t.imports.push(ImportRow::new(Name::EMPTY, Name::EMPTY, 0x3010));
+        b.t.imports.push(ImportRow::new(Name::EMPTY, Name::EMPTY, 0x3018));
+        b.index_import_slots();
+        scan_plt(&mut b, VaRange { va: 0x1000, size: data.len() as u64 });
+        assert_eq!(b.t.import_stubs, [(0x1000, 0), (0x1010, 1)]);
+    }
+
+    #[test]
+    fn aarch64_reloc_classification() {
+        assert_eq!(classify_reloc(Arch::Aarch64, R_AARCH64_ABS64), Some(RelocKind::Abs64));
+        assert_eq!(classify_reloc(Arch::Aarch64, R_AARCH64_COPY), Some(RelocKind::Copy));
+        assert_eq!(classify_reloc(Arch::Aarch64, R_AARCH64_GLOB_DAT), Some(RelocKind::GlobDat));
+        assert_eq!(classify_reloc(Arch::Aarch64, R_AARCH64_JUMP_SLOT), Some(RelocKind::JumpSlot));
+        assert_eq!(classify_reloc(Arch::Aarch64, R_AARCH64_RELATIVE), Some(RelocKind::Relative));
+        assert_eq!(classify_reloc(Arch::Aarch64, R_AARCH64_IRELATIVE), Some(RelocKind::IRelative));
+        assert_eq!(classify_reloc(Arch::Aarch64, R_X86_64_JUMP_SLOT), None);
     }
 }

@@ -411,6 +411,9 @@ fn instruction_start(image: &Image, program: &Program, id: FuncId, va: u64) -> b
     use iced_x86::{Decoder, DecoderOptions};
     let f = program.function(id);
     let Some((start, end)) = f.block_ranges().find(|(s, e)| s.0 <= va && va < e.0) else { return false };
+    if image.arch() == fd_image::Arch::Aarch64 {
+        return (va & 3) == 0;
+    }
     let Some(bytes) = image.bytes_from(start.0) else { return false };
     let len = ((end.0 - start.0) as usize).min(bytes.len());
     let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
@@ -451,6 +454,41 @@ pub fn fingerprint(image: &Image, program: &Program, id: FuncId) -> (String, u64
     for (start, end) in f.block_ranges() {
         let Some(bytes) = image.bytes_from(start.0) else { continue };
         let len = ((end.0 - start.0) as usize).min(bytes.len());
+        if image.arch() == fd_image::Arch::Aarch64 {
+            let mut off = 0usize;
+            while off + 4 <= len {
+                let w = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+                let ins = fd_arm64::decode(w, start.0 + off as u64);
+                for &b in ins.mnemonic().as_bytes() {
+                    mix(u64::from(b));
+                }
+                mix(u64::from(ins.flags));
+                mix(u64::from(ins.rd));
+                mix(u64::from(ins.rn));
+                mix(u64::from(ins.rm));
+                mix(u64::from(ins.ra));
+                if !matches!(
+                    ins.op,
+                    fd_arm64::Op::B
+                        | fd_arm64::Op::Bl
+                        | fd_arm64::Op::BCond
+                        | fd_arm64::Op::Cbz
+                        | fd_arm64::Op::Cbnz
+                        | fd_arm64::Op::Tbz
+                        | fd_arm64::Op::Tbnz
+                        | fd_arm64::Op::Adr
+                        | fd_arm64::Op::Adrp
+                        | fd_arm64::Op::LdrLit
+                        | fd_arm64::Op::LdrswLit
+                        | fd_arm64::Op::LdrVecLit
+                ) && !address_like(ins.imm as u64)
+                {
+                    mix(ins.imm as u64);
+                }
+                off += 4;
+            }
+            continue;
+        }
         let mut decoder = Decoder::with_ip(64, &bytes[..len], start.0, DecoderOptions::NONE);
         while decoder.can_decode() {
             let i = decoder.decode();

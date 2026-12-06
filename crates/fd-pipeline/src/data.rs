@@ -81,6 +81,29 @@ pub(crate) fn is_address(view: &View<'_>, at: Va, value: u64) -> bool {
     if bytes.is_empty() {
         return false;
     }
+    if view.arch() == fd_image::Arch::Aarch64 {
+        if bytes.len() < 4 || (at.0 & 3) != 0 {
+            return false;
+        }
+        let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let ins = fd_arm64::decode(w, at.0);
+        return match ins.op {
+            fd_arm64::Op::Adr => ins.imm as u64 == value,
+            fd_arm64::Op::Adrp => (value & !0xfff) == ins.imm as u64,
+            fd_arm64::Op::AddImm if ins.rd < 31 && ins.rn < 31 => (value & 0xfff) == (ins.imm as u64 & 0xfff),
+            fd_arm64::Op::LdrLit | fd_arm64::Op::LdrswLit | fd_arm64::Op::LdrVecLit => {
+                let target = ins.imm as u64;
+                target == value || view.word(target) == Some(Word::Slot(value))
+            }
+            fd_arm64::Op::Ldr | fd_arm64::Op::Ldrs | fd_arm64::Op::LdrVec | fd_arm64::Op::Ldra
+                if ins.addr_mode() == fd_arm64::AddrMode::Offset =>
+            {
+                // Address materialized via `adrp + ldr [x, #off]` (GOT slot or global load).
+                true
+            }
+            _ => false,
+        };
+    }
     let mut decoder = Decoder::with_ip(64, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
     let ins = decoder.decode();
     if ins.is_invalid() {
@@ -109,6 +132,32 @@ pub(crate) fn derived_bases(view: &View<'_>, at: Va, value: u64) -> [u64; 2] {
     let bytes = view.bytes_from(at.0);
     if bytes.is_empty() {
         return [0; 2];
+    }
+    if view.arch() == fd_image::Arch::Aarch64 {
+        if bytes.len() < 4 || (at.0 & 3) != 0 {
+            return [0; 2];
+        }
+        let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let ins = fd_arm64::decode(w, at.0);
+        let mut bases = [0; 2];
+        match ins.op {
+            fd_arm64::Op::Ldr
+            | fd_arm64::Op::Ldrs
+            | fd_arm64::Op::Str
+            | fd_arm64::Op::LdrVec
+            | fd_arm64::Op::StrVec
+            | fd_arm64::Op::Ldp
+            | fd_arm64::Op::Stp
+                if ins.addr_mode() == fd_arm64::AddrMode::Offset && ins.imm != 0 =>
+            {
+                bases[0] = value.wrapping_sub(ins.imm as u64);
+            }
+            fd_arm64::Op::AddImm if ins.imm != 0 => {
+                bases[1] = value.wrapping_sub(ins.imm as u64);
+            }
+            _ => {}
+        }
+        return bases;
     }
     let mut decoder = Decoder::with_ip(64, &bytes[..bytes.len().min(15)], at.0, DecoderOptions::NONE);
     let ins = decoder.decode();

@@ -56,7 +56,7 @@ const COMMANDS: &[Command] = &[
         name: "info",
         usage: "info FILE",
         about: "Format, architecture, sections, imports, function hints, debug pointers; and the\n\
-                discovery counters when the image is x86-64.",
+                discovery counters when the image is x86-64 or AArch64.",
         flags: &[JOBS, PDB, NO_DEBUG, NO_LIBSIG, COMPILER, LIBSIG, NO_CLASS_METADATA],
         run: cmd_info,
     },
@@ -633,7 +633,7 @@ mod serve;
 
 fn general_help() -> String {
     let mut s = String::from(
-        "fast-decomp: a fast static decompiler for x86-64 PE and ELF images\n\nusage: fast-decomp COMMAND FILE [OPTIONS]\n\ncommands:\n",
+        "fast-decomp: a fast static decompiler for x86-64 and AArch64 PE, ELF, and Mach-O images\n\nusage: fast-decomp COMMAND FILE [OPTIONS]\n\ncommands:\n",
     );
     for c in COMMANDS {
         s.push_str(&format!("  {}\n", c.usage.replace('\n', "\n      ")));
@@ -853,7 +853,7 @@ fn cmd_info(args: &Args) -> Result<ExitCode, Failure> {
         fd_pipeline::load_image(&args.file).map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
     let mut text = String::new();
     fd_pipeline::image_info(&image, &mut text);
-    if image.arch() == fd_pipeline::Arch::X86_64 {
+    if matches!(image.arch(), fd_pipeline::Arch::X86_64 | fd_pipeline::Arch::Aarch64) {
         let dir = Path::new(&args.file).parent();
         let session = Session::open_image(image, &args.options()?, Default::default(), dir)
             .map_err(|e| usage_error(format!("{}: {e}", args.file)))?;
@@ -895,7 +895,9 @@ fn cmd_info(args: &Args) -> Result<ExitCode, Failure> {
             None => text.push_str("debug names  none\n"),
         }
     } else {
-        text.push_str("\nfunctions    not discovered: only x86-64 images are decompiled so far\n");
+        text.push_str(
+            "\nfunctions    not discovered: only x86-64 and AArch64 images are decompiled so far\n",
+        );
     }
     out(&text)?;
     Ok(ExitCode::SUCCESS)
