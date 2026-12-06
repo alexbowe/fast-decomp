@@ -5,6 +5,8 @@
 //! The algorithms, their rules and their measured results are documented in
 //! `docs/internals/DISCOVERY.md`.
 
+mod aarch64;
+mod aarch64_tables;
 mod code;
 mod ctx;
 mod data;
@@ -160,6 +162,10 @@ pub fn discover_timed(image: &Image, options: &Options<'_>) -> Result<(Program, 
             driver.run(options);
             Ok(driver.finish())
         }
-        arch => Err(DiscoverError::UnsupportedArch(arch)),
+        Arch::Aarch64 => {
+            let mut driver = driver::Driver::<aarch64::Aarch64>::new(image, options);
+            driver.run(options);
+            Ok(driver.finish())
+        }
     }
 }

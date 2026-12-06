@@ -62,6 +62,7 @@ pub struct View<'a> {
     functions: Vec<u64>,
     symbols: Vec<Symbol<'a>>,
     image_base: u64,
+    arch: Option<fd_image::Arch>,
 }
 
 /// What a pointer-sized word of the image holds once it is loaded at its preferred base.
@@ -109,6 +110,7 @@ impl<'a> View<'a> {
             functions: functions.into_iter().collect(),
             symbols,
             image_base: image.image_base(),
+            arch: Some(image.arch()),
         };
         view.finish();
         view
@@ -171,6 +173,10 @@ impl<'a> View<'a> {
 
     pub fn image_base(&self) -> u64 {
         self.image_base
+    }
+
+    pub fn arch(&self) -> fd_image::Arch {
+        self.arch.unwrap_or(fd_image::Arch::X86_64)
     }
 
     /// The loader rebases pointers (PE base relocations, ELF relative relocations): pointers in

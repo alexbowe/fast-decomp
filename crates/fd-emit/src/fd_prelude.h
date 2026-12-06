@@ -85,6 +85,21 @@ FD_CLOBBERED_GPRS(FD_CLOBBERED)
     X(uint128_t, xmm9) X(uint128_t, xmm10) X(uint128_t, xmm11) X(uint128_t, xmm12) X(uint128_t, xmm13) \
     X(uint128_t, xmm14) X(uint128_t, xmm15)
 FD_CLOBBERED_XMM(FD_CLOBBERED)
+#define FD_CLOBBERED_ARM64(X) X(uint64_t, x0) X(uint64_t, x1) X(uint64_t, x2) X(uint64_t, x3) \
+    X(uint64_t, x4) X(uint64_t, x5) X(uint64_t, x6) X(uint64_t, x7) X(uint64_t, x8) X(uint64_t, x9) \
+    X(uint64_t, x10) X(uint64_t, x11) X(uint64_t, x12) X(uint64_t, x13) X(uint64_t, x14) X(uint64_t, x15) \
+    X(uint64_t, x16) X(uint64_t, x17) X(uint64_t, x18) X(uint64_t, x19) X(uint64_t, x20) X(uint64_t, x21) \
+    X(uint64_t, x22) X(uint64_t, x23) X(uint64_t, x24) X(uint64_t, x25) X(uint64_t, x26) X(uint64_t, x27) \
+    X(uint64_t, x28) X(uint64_t, x29) X(uint64_t, x30) X(uint64_t, sp) \
+    X(bool, n) X(bool, z) X(bool, c) X(bool, v) X(uint32_t, fpsr) \
+    X(uint128_t, v0) X(uint128_t, v1) X(uint128_t, v2) X(uint128_t, v3) X(uint128_t, v4) X(uint128_t, v5) \
+    X(uint128_t, v6) X(uint128_t, v7) X(uint64_t, d8) X(uint64_t, d9) X(uint64_t, d10) X(uint64_t, d11) \
+    X(uint64_t, d12) X(uint64_t, d13) X(uint64_t, d14) X(uint64_t, d15) X(uint64_t, v8h) X(uint64_t, v9h) \
+    X(uint64_t, v10h) X(uint64_t, v11h) X(uint64_t, v12h) X(uint64_t, v13h) X(uint64_t, v14h) X(uint64_t, v15h) \
+    X(uint128_t, v16) X(uint128_t, v17) X(uint128_t, v18) X(uint128_t, v19) X(uint128_t, v20) X(uint128_t, v21) \
+    X(uint128_t, v22) X(uint128_t, v23) X(uint128_t, v24) X(uint128_t, v25) X(uint128_t, v26) X(uint128_t, v27) \
+    X(uint128_t, v28) X(uint128_t, v29) X(uint128_t, v30) X(uint128_t, v31)
+FD_CLOBBERED_ARM64(FD_CLOBBERED)
 
 /* A stack argument of a call the analysis did not find written; `where` names its slot. */
 #define __unset(where) __undef64()

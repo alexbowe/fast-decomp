@@ -33,6 +33,8 @@ pub static SYSV: AbiDesc = AbiDesc {
     stack_align: 16,
     return_address_bytes: 8,
     link: None,
+    variadic_vec_count_reg: Some(RAX),
+    variadic_in_regs: true,
     entry_values: &[(DF, 0)],
 };
 
@@ -56,6 +58,8 @@ pub static WIN64: AbiDesc = AbiDesc {
     stack_align: 16,
     return_address_bytes: 8,
     link: None,
+    variadic_vec_count_reg: None,
+    variadic_in_regs: true,
     entry_values: &[(DF, 0)],
 };
 

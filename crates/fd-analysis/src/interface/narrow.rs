@@ -71,7 +71,7 @@ pub(crate) fn narrow_variadic_calls(
     s: &mut NarrowScratch,
 ) -> u32 {
     let Some(callees) = ctx.callees else { return 0 };
-    let al = (!abi.args_share_positions).then(|| abi.int_results.first().copied()).flatten();
+    let al = abi.variadic_vec_count_reg;
     let vec_args = RegSet::from_regs(abi.vec_args);
     let arg_regs = RegSet::from_regs(abi.int_args).union(vec_args);
     let mut removed = 0;
@@ -90,16 +90,18 @@ pub(crate) fn narrow_variadic_calls(
             let keep = match callees.callee(func.inst_va(inst), target, false) {
                 Callee::Proto(proto, _) if proto.variadic && proto.lifted => {
                     let mut used = fixed_regs(&proto);
-                    match counted_regs(func, ctx, inst, &proto, abi, s) {
-                        Some(counted) => used = used.union(counted),
-                        None => {
-                            let mut candidates = arg_regs;
-                            if let Some(n) = al_value {
-                                for &reg in abi.vec_args.iter().skip(n as usize) {
-                                    candidates.remove(reg);
+                    if abi.variadic_in_regs {
+                        match counted_regs(func, ctx, inst, &proto, abi, s) {
+                            Some(counted) => used = used.union(counted),
+                            None => {
+                                let mut candidates = arg_regs;
+                                if let Some(n) = al_value {
+                                    for &reg in abi.vec_args.iter().skip(n as usize) {
+                                        candidates.remove(reg);
+                                    }
                                 }
+                                used = used.union(candidates);
                             }
-                            used = used.union(candidates);
                         }
                     }
                     Some(used)

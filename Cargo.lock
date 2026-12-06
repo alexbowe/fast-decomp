@@ -64,6 +64,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-arm64"
+version = "0.1.0"
+dependencies = [
+ "fd-core",
+ "fd-discover",
+ "fd-image",
+ "fd-ir",
+ "fd-opt",
+]
+
+[[package]]
 name = "fd-classes"
 version = "0.1.0"
 dependencies = [
@@ -107,6 +118,7 @@ dependencies = [
 name = "fd-discover"
 version = "0.1.0"
 dependencies = [
+ "fd-arm64",
  "fd-core",
  "fd-image",
  "fd-ir",
@@ -197,6 +209,7 @@ name = "fd-pipeline"
 version = "0.1.0"
 dependencies = [
  "fd-analysis",
+ "fd-arm64",
  "fd-classes",
  "fd-core",
  "fd-data",

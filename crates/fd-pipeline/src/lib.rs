@@ -20,6 +20,7 @@ mod invalidate;
 mod json;
 pub mod libsig;
 mod names;
+mod objc;
 mod project;
 mod rerun;
 mod resident;

@@ -18,6 +18,7 @@ mod msvc;
 pub mod pdb;
 mod rust;
 pub mod strnames;
+pub mod swift;
 
 pub use fd_image::Format;
 pub use ident::{MAX_SPELLED, abbreviate, fnv1a, from_qualified, sanitize};
@@ -31,6 +32,7 @@ pub enum Scheme {
     Itanium,
     Msvc,
     Rust,
+    Swift,
 }
 
 impl Scheme {
@@ -40,6 +42,7 @@ impl Scheme {
             Scheme::Itanium => "itanium",
             Scheme::Msvc => "msvc",
             Scheme::Rust => "rust",
+            Scheme::Swift => "swift",
         }
     }
 }
@@ -297,6 +300,9 @@ impl Demangler {
         }
         if name.starts_with('?') {
             return if msvc::demangle(name, &mut self.out) { Scheme::Msvc } else { Scheme::Plain };
+        }
+        if swift::is_swift(name) {
+            return if swift::demangle(name, &mut self.out) { Scheme::Swift } else { Scheme::Plain };
         }
         Scheme::Plain
     }

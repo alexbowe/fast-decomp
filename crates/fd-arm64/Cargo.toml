@@ -1,0 +1,18 @@
+[package]
+name = "fd-arm64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+fd-core.workspace = true
+fd-ir.workspace = true
+
+[dev-dependencies]
+fd-discover.workspace = true
+fd-image.workspace = true
+fd-opt.workspace = true

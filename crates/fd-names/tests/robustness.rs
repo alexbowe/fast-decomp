@@ -57,6 +57,13 @@ const SEEDS: &[&str] = &[
     "_RINvCshNomWfStjau_1r5totalNtB2_4RectEB2_",
     "_RNCNvCsgStHSCytQ6I_7mycrate4main0B3_",
     "_ZN4core3fmt5write17h0123456789abcdefE",
+    "_$s10Foundation13URLComponentsV3url23resolvingAgainstBaseURLACSgAA0G0Vh_SbtcfC",
+    "_$s7SwiftUI12_FrameLayoutV5width6height9alignmentAC12CoreGraphics7CGFloatVSg_AjA9AlignmentVtcfC",
+    "_$s7SwiftUI13withAnimationyxAA0D0VSg_xyKXEtKlF",
+    "_$s7SwiftUI14EnvironmentKeyP12_valuesEqualySb5ValueQz_AFtFZTq",
+    "_$sScA15unownedExecutorScevgTj",
+    "_$s9SwiftData6SchemaC7VersionVyAESi_S2itcfC",
+    "_TtC10Calculator11AppDelegate",
 ];
 
 /// xorshift64: the same mutants on every run.

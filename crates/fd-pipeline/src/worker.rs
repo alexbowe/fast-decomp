@@ -199,6 +199,7 @@ pub struct Worker {
     builder: FuncGraphBuilder,
     graph: FuncGraph,
     lift: LiftScratch,
+    lift_arm64: fd_arm64::LiftScratch,
     func: Function,
     /// The lifted function, kept for V3 in verify mode.
     lifted: Function,
@@ -294,7 +295,7 @@ pub struct Worker {
     diagnostics: Vec<Diagnostic>,
     stats: FuncStats,
     /// Unlifted counts of the lifter scratch a panic threw away.
-    carried_unlifted: Vec<(fd_x86::Mnemonic, u32)>,
+    carried_unlifted: Vec<(String, u32)>,
     /// The last function was larger than [`LARGE_FUNCTION`]: the buffers are rebuilt before the
     /// next one.
     oversized: bool,
@@ -318,6 +319,7 @@ impl Worker {
             builder: FuncGraphBuilder::new(),
             graph: FuncGraph::new(),
             lift: LiftScratch::new(),
+            lift_arm64: fd_arm64::LiftScratch::new(),
             func: Function::new(&fd_x86::ISA),
             lifted: Function::new(&fd_x86::ISA),
             spare: Function::new(&fd_x86::ISA),
@@ -387,7 +389,8 @@ impl Worker {
     /// function the thread had processed before).
     fn rebuild(&mut self) {
         let mut carried = std::mem::take(&mut self.carried_unlifted);
-        carried.extend_from_slice(self.lift.unlifted());
+        carried.extend(self.lift.unlifted().iter().map(|&(m, n)| (format!("{m:?}").to_lowercase(), n)));
+        carried.extend(self.lift_arm64.unlifted().iter().map(|&(m, n)| (m.to_string(), n)));
         let virtual_args = std::mem::take(&mut self.virtual_args);
         let flow_values = std::mem::take(&mut self.flow_values);
         let user_tags = std::mem::take(&mut self.user_tags);
@@ -401,22 +404,25 @@ impl Worker {
     /// The worker's counts of unlifted instructions, to be put back with
     /// [`restore_unlifted`](Self::restore_unlifted): a function processed again was counted by
     /// its first run.
-    pub(crate) fn unlifted_counts(&self) -> Vec<(fd_x86::Mnemonic, u32)> {
+    pub(crate) fn unlifted_counts(&self) -> Vec<(String, u32)> {
         let mut counts = self.carried_unlifted.clone();
-        counts.extend_from_slice(self.lift.unlifted());
+        counts.extend(self.lift.unlifted().iter().map(|&(m, n)| (format!("{m:?}").to_lowercase(), n)));
+        counts.extend(self.lift_arm64.unlifted().iter().map(|&(m, n)| (m.to_string(), n)));
         counts
     }
 
-    pub(crate) fn restore_unlifted(&mut self, counts: Vec<(fd_x86::Mnemonic, u32)>) {
+    pub(crate) fn restore_unlifted(&mut self, counts: Vec<(String, u32)>) {
         self.carried_unlifted = counts;
         self.lift.clear_unlifted();
+        self.lift_arm64.clear_unlifted();
     }
 
     /// Appends the instructions that became `Unknown` since this worker was created, per
     /// mnemonic (a mnemonic may appear twice).
-    pub fn unlifted(&self, out: &mut Vec<(fd_x86::Mnemonic, u32)>) {
+    pub fn unlifted(&self, out: &mut Vec<(String, u32)>) {
         out.extend_from_slice(&self.carried_unlifted);
-        out.extend_from_slice(self.lift.unlifted());
+        out.extend(self.lift.unlifted().iter().map(|&(m, n)| (format!("{m:?}").to_lowercase(), n)));
+        out.extend(self.lift_arm64.unlifted().iter().map(|&(m, n)| (m.to_string(), n)));
     }
 
     /// Runs `work` on function `id`, isolating panics: a panic is recorded as an internal error
@@ -967,7 +973,7 @@ impl Worker {
                 own,
                 noreturn: session.program().function(id).is_noreturn(),
                 strings: Some(&strings),
-                unknown_call: Some(fd_x86::call_sets(session.abi())),
+                unknown_call: Some(crate::resolver::call_sets_for_abi(session.abi())),
                 written: Some(self.written),
                 verify: verify.is_some(),
                 result_demand: demand.result,
@@ -1506,12 +1512,45 @@ impl Worker {
             component,
             &self.resolver,
         );
-        let options =
-            LiftOptions { all_flags: false, resolver: Some(&resolver), through_rax: &session.through_rax };
-        self.stats.lift =
-            fd_x86::lift_with(&self.graph, &code, session.abi(), &options, &mut self.func, &mut self.lift);
+        match image.arch() {
+            fd_image::Arch::X86_64 => {
+                let options = LiftOptions {
+                    all_flags: false,
+                    resolver: Some(&resolver),
+                    through_rax: &session.through_rax,
+                };
+                self.stats.lift = fd_x86::lift_with(
+                    &self.graph,
+                    &code,
+                    session.abi(),
+                    &options,
+                    &mut self.func,
+                    &mut self.lift,
+                );
+                self.diagnostics.extend(self.lift.diagnostics.iter().cloned());
+            }
+            fd_image::Arch::Aarch64 => {
+                let options = fd_arm64::LiftOptions { all_flags: false, resolver: Some(&resolver) };
+                let s = fd_arm64::lift_with(
+                    &self.graph,
+                    &code,
+                    session.abi(),
+                    &options,
+                    &mut self.func,
+                    &mut self.lift_arm64,
+                );
+                self.stats.lift = fd_x86::LiftStats {
+                    machine_insts: s.machine_insts,
+                    exact: s.exact,
+                    intrinsic: s.intrinsic,
+                    unknown: s.unknown,
+                    ir_insts: s.ir_insts,
+                    ir_blocks: s.ir_blocks,
+                };
+                self.diagnostics.extend(self.lift_arm64.diagnostics.iter().cloned());
+            }
+        }
         self.written = written_registers(&self.func);
-        self.diagnostics.extend(self.lift.diagnostics.iter().cloned());
     }
 
     /// Counts the calls and exits of the lifted function whose target has no summary for it

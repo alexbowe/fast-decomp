@@ -231,6 +231,13 @@ pub struct AbiDesc {
     pub return_address_bytes: u32,
     /// The register that holds the return address at function entry (AArch64 `x30`), if any.
     pub link: Option<RegId>,
+    /// Register carrying the vector argument count at variadic calls (System V AMD64 `al` = `rax`),
+    /// if any. `None` on Win64 and AArch64.
+    pub variadic_vec_count_reg: Option<RegId>,
+    /// Whether anonymous variadic arguments may be passed in registers (true on SysV, Win64,
+    /// Linux AAPCS64; false on Darwin ARM64, where anonymous variadic arguments always go on the
+    /// stack).
+    pub variadic_in_regs: bool,
     /// Registers the convention gives a fixed value at function entry and at every call: a
     /// conforming caller sets them before it calls and a callee returns with them unchanged, so
     /// their value after a call is the one before it. A premise, not a fact of the code: SSA
@@ -335,6 +342,8 @@ pub mod test_isa {
         stack_align: 16,
         return_address_bytes: 8,
         link: None,
+        variadic_vec_count_reg: None,
+        variadic_in_regs: true,
         entry_values: &[],
     };
 }
