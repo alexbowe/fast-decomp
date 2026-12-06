@@ -311,6 +311,14 @@ pub(super) fn solve(ins: &Instruction, layout: &Layout, rng: &mut Rng) -> Result
             out.targets.push(target);
             out.gpr(Register::RAX, mask, target)?;
         }
+        // `movdir64b dst_reg, [src]` writes 64 bytes to the 64-byte-aligned address in op0.
+        Mnemonic::Movdir64b => {
+            let dst = ins.op0_register();
+            let mask = if dst.size() == 4 { u64::from(u32::MAX) } else { u64::MAX };
+            let target = pick_target(rng, layout, 64) & !63;
+            out.targets.push(target);
+            out.gpr(dst, mask, target)?;
+        }
         _ => {}
     }
     if ins.has_rep_prefix() || ins.has_repne_prefix() {
